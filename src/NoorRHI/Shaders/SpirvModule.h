@@ -29,6 +29,10 @@ public:
     [[nodiscard]] std::expected<void, Error> moveBinding(std::uint32_t set, std::uint32_t binding, std::uint32_t target);
     //! The named function takes the donor body, donor types merge by structure, and donor callees link to host functions of the same name and type.
     [[nodiscard]] std::expected<void, Error> replaceFunction(std::string_view name, std::span<const std::uint32_t> donor);
+    //! Copies the donor function donorName and its callees as the function name; callees and variables link to the host as in replaceFunction.
+    [[nodiscard]] std::expected<void, Error> addFunction(std::string_view name, std::span<const std::uint32_t> donor, std::string_view donorName);
+    //! The function name(index, payload) calls callee index with the payload and returns its result, or returns the payload for other indices.
+    [[nodiscard]] std::expected<void, Error> writeSwitch(std::string_view name, std::span<const std::string_view> callees);
 
 private:
     struct Instruction {
@@ -73,6 +77,8 @@ private:
 
     [[nodiscard]] std::expected<std::uint32_t, Error> mergeId(Merge& merge, std::uint32_t id);
     [[nodiscard]] std::expected<std::uint32_t, Error> mergeGlobal(Merge& merge, std::uint32_t id);
+    [[nodiscard]] std::expected<std::uint32_t, Error> mergeVariable(Merge& merge, std::uint32_t id);
+    [[nodiscard]] std::expected<std::vector<Instruction>, Error> mergeDecorations(Merge& merge, std::uint32_t id);
     [[nodiscard]] std::expected<std::uint32_t, Error> mergeFunction(Merge& merge, std::uint32_t id);
     [[nodiscard]] std::expected<std::vector<Instruction>, Error> mergeBody(Merge& merge, std::uint32_t function, bool replacing,
                                                                        std::span<const std::uint32_t> parameters);

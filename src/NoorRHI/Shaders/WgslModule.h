@@ -2,11 +2,12 @@
 
 #include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
-#include <vector>
 #include <utility>
+#include <vector>
 
 #include "NoorRHI/Core/Error.h"
 
@@ -24,6 +25,10 @@ public:
     [[nodiscard]] std::expected<void, Error> moveBinding(std::uint32_t group, std::uint32_t binding, std::uint32_t target);
     //! The named function takes the donor function of that name, and the names in the donor link to host functions and structs of the same name.
     [[nodiscard]] std::expected<void, Error> replaceFunction(std::string_view name, std::string_view donor);
+    //! Copies donorName as name; a used donor declaration links to the host one of its binding, or of its base name and shape, else it is copied.
+    [[nodiscard]] std::expected<void, Error> addFunction(std::string_view name, std::string_view donor, std::string_view donorName);
+    //! The function name(index, payload) returns callee index of the payload, or the payload for other indices.
+    [[nodiscard]] std::expected<void, Error> writeSwitch(std::string_view name, std::span<const std::string_view> callees);
 
 private:
     struct Definition {

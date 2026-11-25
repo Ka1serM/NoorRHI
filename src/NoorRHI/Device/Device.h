@@ -47,12 +47,24 @@ struct DeviceInfo {
     std::string name;
     std::uint32_t vendorId = 0;
     std::uint32_t deviceId = 0;
+    //! The largest device-local heap; 0 when the API does not tell.
+    std::uint64_t memoryBytes = 0;
+};
+
+//! A library that records into NoorRHI command lists names the Vulkan extensions it needs; the device fails to open without them.
+class ExtensionProvider {
+public:
+    virtual ~ExtensionProvider() = default;
+
+    virtual std::vector<std::string> getInstanceExtensions() const { return {}; }
+    virtual std::vector<std::string> getDeviceExtensions(std::uintptr_t, std::uintptr_t) const { return {}; }
 };
 
 struct DeviceConfig {
     bool enableValidation = false;
     std::string_view applicationName = "NoorRHI";
     SurfaceProvider* presentation = nullptr;
+    const ExtensionProvider* extensions = nullptr;
     std::filesystem::path pipelineDirectory;
     bool hardwareRayTracing = true;
     bool cooperativeMatrices = true;

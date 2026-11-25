@@ -1,6 +1,7 @@
 #pragma once
 
 #include "NoorRHI/Commands/CommandList.h"
+#include "NoorRHI/Commands/RenderGraph.h"
 #include "NoorRHI/Commands/TimestampQuery.h"
 #include "NoorRHI/Core/Error.h"
 #include "NoorRHI/Core/Format.h"

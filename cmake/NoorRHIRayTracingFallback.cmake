@@ -6,6 +6,7 @@ foreach(stage IN LISTS stages)
     set(entries_${stage} "")
 endforeach()
 set(payloads "")
+set(callables "")
 foreach(declaration IN LISTS declarations)
     string(REGEX MATCH "\"([a-z]+)\"" ignored "${declaration}")
     set(stage "${CMAKE_MATCH_1}")
@@ -13,6 +14,13 @@ foreach(declaration IN LISTS declarations)
     string(REGEX MATCH "([A-Za-z_][A-Za-z0-9_]*)[ \t\r\n]*\\(" ignored "${signature}")
     set(name "${CMAKE_MATCH_1}")
     list(APPEND entries_${stage} "${name}")
+    if(stage STREQUAL "callable")
+        string(REGEX MATCH "inout[ \t\r\n]+([A-Za-z_][A-Za-z0-9_:]*)" ignored "${declaration}")
+        if(NOT CMAKE_MATCH_1)
+            message(FATAL_ERROR "${SOURCE}: the callable shader ${name} needs an inout payload as its only parameter")
+        endif()
+        list(APPEND callables "${name}:${CMAKE_MATCH_1}")
+    endif()
     if(stage MATCHES "^(miss|closesthit|anyhit)$")
         string(REGEX MATCH "inout[ \t\r\n]+([A-Za-z_][A-Za-z0-9_:]*)" ignored "${declaration}")
         if(NOT CMAKE_MATCH_1)
@@ -68,6 +76,34 @@ void noorrhi_raygen_${name}(uint3 id : SV_DispatchThreadID) {
 }
 ")
 endforeach()
+
+#! The software pipeline links the function noorrhi_callable_<name> of each callable shader; the compute entry keeps them in the module.
+if(callables)
+    set(keep "")
+    foreach(item IN LISTS callables)
+        string(REGEX MATCH "^([^:]+):(.*)$" ignored "${item}")
+        set(name "${CMAKE_MATCH_1}")
+        set(type "${CMAKE_MATCH_2}")
+        string(APPEND generated "
+[noinline]
+${type} noorrhi_callable_${name}(${type} payload) {
+    ${name}(payload);
+    return payload;
+}
+")
+        string(APPEND keep "    {
+        Ptr<${type}> target = rootArguments<Ptr<${type}>>();
+        target[0] = noorrhi_callable_${name}(target[0]);
+    }
+")
+    endforeach()
+    string(APPEND generated "
+[shader(\"compute\")]
+[numthreads(1, 1, 1)]
+void noorrhi_keep_callables() {
+${keep}}
+")
+endif()
 
 file(WRITE "${OUTPUT}" "#line 1 \"${SOURCE}\"\n${text}\n#line 1 \"${OUTPUT}\"\n${generated}")
 set(list_file "")

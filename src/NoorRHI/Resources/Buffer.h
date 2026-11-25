@@ -18,6 +18,7 @@ struct Buffer;
 std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device, std::size_t bytes, std::size_t alignment, BufferMemory memory);
 std::uint64_t getAddress(const Buffer& buffer);
 std::expected<void, Error> uploadBuffer(Buffer& buffer, const void* data, std::size_t bytes, std::size_t offset);
+std::expected<void, Error> clearBuffer(Buffer& buffer);
 std::expected<void, Error> downloadBuffer(const Buffer& buffer, void* data, std::size_t bytes, std::size_t offset);
 }
 
@@ -63,6 +64,12 @@ public:
         if (data.empty())
             return {};
         return Backend::uploadBuffer(*backend, data.data(), data.size_bytes(), offset * sizeof(T));
+    }
+
+    [[nodiscard]] std::expected<void, Error> clear() {
+        if (!backend)
+            return fail(ErrorCode::InvalidArgument, "the buffer is not open");
+        return Backend::clearBuffer(*backend);
     }
 
     [[nodiscard]] std::expected<void, Error> download(const std::span<T> destination, const std::size_t offset = 0) const {

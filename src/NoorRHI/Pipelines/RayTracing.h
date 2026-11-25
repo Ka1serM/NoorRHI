@@ -93,12 +93,19 @@ struct RayTracingInterface {
 class RayTracingLibrary {
 public:
     [[nodiscard]] std::expected<void, Error> open(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface);
+    //! Returns once the compilation starts; the shader code must stay valid until the library is ready, and a pipeline that links it waits for it.
+    [[nodiscard]] std::expected<void, Error> openAsync(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface);
+    bool isReady() const;
+    [[nodiscard]] std::expected<void, Error> wait() const;
 
     Backend::RayTracingLibrary* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
     friend class RayTracingPipeline;
+
+    [[nodiscard]] std::expected<void, Error> openAsync(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface,
+                                                       bool background);
 
     std::shared_ptr<Backend::RayTracingLibrary> backend;
 };
@@ -107,11 +114,18 @@ class RayTracingPipeline {
 public:
     [[nodiscard]] std::expected<void, Error> open(Device& device, std::span<const RayTracingLibrary> libraries, std::span<const std::uint32_t> hitGroups);
     [[nodiscard]] std::expected<void, Error> open(const RayTracingPipeline& linked, std::span<const std::uint32_t> hitGroups);
+    //! Waits for the libraries, then returns once the compilation of the software kernels starts; a hardware link is ready at once.
+    [[nodiscard]] std::expected<void, Error> openAsync(Device& device, std::span<const RayTracingLibrary> libraries, std::span<const std::uint32_t> hitGroups);
+    bool isReady() const;
+    [[nodiscard]] std::expected<void, Error> wait() const;
 
     const Backend::RayTracingPipeline* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    [[nodiscard]] std::expected<void, Error> openAsync(Device& device, std::span<const RayTracingLibrary> libraries, std::span<const std::uint32_t> hitGroups,
+                                                       bool background);
+
     std::shared_ptr<const Backend::RayTracingPipeline> backend;
 };
 

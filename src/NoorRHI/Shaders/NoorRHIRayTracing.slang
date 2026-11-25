@@ -92,6 +92,11 @@ public void traceRay<P>(AccelerationStructureHandle scene, uint flags, uint mask
     TraceRay(noorrhi_scene(scene), flags, mask, hitGroupOffset, hitGroupStride, missIndex, ray, payload);
 }
 
+//! Runs callable shader index of the pipeline; the callable shaders of its libraries count in library order.
+public void callShader<P>(uint index, inout P payload) {
+    CallShader(index, payload);
+}
+
 public uint3 launchIndex() { return DispatchRaysIndex(); }
 public uint3 launchSize() { return DispatchRaysDimensions(); }
 public float hitT() { return RayTCurrent(); }
@@ -605,6 +610,16 @@ public void traceRay<P : IRayPayload>(AccelerationStructureHandle scene, uint fl
     const uint shader = misses[missIndex];
     if (shader != noorrhi_none)
         payload.noorrhiMiss(shader);
+}
+
+//! The software pipeline replaces this body with a switch that calls the linked callable function of index.
+[noinline]
+P noorrhi_callable<P>(uint index, P payload) {
+    return payload;
+}
+
+public void callShader<P>(uint index, inout P payload) {
+    payload = noorrhi_callable(index, payload);
 }
 
 #endif

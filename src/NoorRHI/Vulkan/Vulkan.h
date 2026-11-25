@@ -28,9 +28,24 @@ namespace NoorRHI::Backend {
 
 inline constexpr std::size_t argumentAlignment = 16;
 inline constexpr std::size_t argumentChunkBytes = 256u * 1024u;
+inline constexpr std::size_t maxFreeChunks = 64;
+inline constexpr std::size_t maxUploadBytes = std::size_t{128} << 20;
 inline constexpr std::uint32_t samplerBinding = 0;
 inline constexpr std::uint32_t sampledImageBinding = 2;
 inline constexpr std::uint32_t storageImageBinding = 3;
+
+#if defined(_WIN32)
+//! Windows shares memory and semaphores as NT handles, other systems as file descriptors.
+inline constexpr vk::ExternalMemoryHandleTypeFlagBits externalMemoryHandle = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueWin32;
+inline constexpr vk::ExternalSemaphoreHandleTypeFlagBits externalSemaphoreHandle = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueWin32;
+inline constexpr const char* externalMemoryExtension = "VK_KHR_external_memory_win32";
+inline constexpr const char* externalSemaphoreExtension = "VK_KHR_external_semaphore_win32";
+#else
+inline constexpr vk::ExternalMemoryHandleTypeFlagBits externalMemoryHandle = vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd;
+inline constexpr vk::ExternalSemaphoreHandleTypeFlagBits externalSemaphoreHandle = vk::ExternalSemaphoreHandleTypeFlagBits::eOpaqueFd;
+inline constexpr const char* externalMemoryExtension = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+inline constexpr const char* externalSemaphoreExtension = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
+#endif
 
 vk::Format getVulkanFormat(ImageFormat format);
 std::unexpected<Error> failVulkan(vk::Result result, std::string_view operation);
@@ -179,6 +194,7 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     std::expected<Token, Error> submit(VulkanCommandList& list, std::span<const Token> waits, BinarySemaphores binary);
     std::expected<Token, Error> execute(const std::function<void(VulkanCommandList&)>& record);
     std::expected<void, Error> download(std::span<std::byte> destination, const std::function<void(vk::CommandBuffer, const Allocation&)>& record);
+    std::expected<void, Error> limitUploads(Token token, std::size_t bytes);
     void discard(VulkanCommandList& list);
     std::expected<std::uint32_t, Error> writeDescriptor(SlotAllocator& slots, std::uint32_t binding, vk::DescriptorType type,
                                                         const vk::DescriptorImageInfo& image);
@@ -198,8 +214,8 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     std::vector<std::uint32_t> sharedFamilies;
     bool presentation = false;
     bool debugLabels = false;
-    bool externalMemoryFd = false;
-    bool externalSemaphoreFd = false;
+    bool exportsMemory = false;
+    bool exportsSemaphores = false;
     bool fifoLatestReady = false;
     bool allowHardwareRayTracing = true;
     bool allowCooperativeMatrices = true;
@@ -219,6 +235,7 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
 
     std::mutex mutex;
     std::vector<Allocation> freeChunks;
+    std::size_t uploadedBytes = 0;
     std::uint64_t nextListId = 1;
     std::set<std::uint64_t> openLists;
     std::deque<Retired> retired;
@@ -237,7 +254,7 @@ private:
     std::expected<void, Error> createInstance(const DeviceConfig& config);
     std::expected<vk::UniqueSurfaceKHR, Error> createProbeSurface(const DeviceConfig& config);
     std::expected<void, Error> selectPhysicalDevice(vk::SurfaceKHR probeSurface);
-    std::expected<void, Error> createDevice(vk::SurfaceKHR probeSurface);
+    std::expected<void, Error> createDevice(const DeviceConfig& config, vk::SurfaceKHR probeSurface);
     std::expected<void, Error> createMemoryHeaps();
     std::expected<std::uint32_t, Error> addBlock(std::uint32_t heapIndex, vk::DeviceSize size);
     std::expected<Allocation, Error> allocate(std::uint32_t heapIndex, vk::DeviceSize size, vk::DeviceSize alignment);
@@ -252,11 +269,13 @@ private:
 struct VulkanBuffer final : Buffer {
     ~VulkanBuffer() override;
 
+    std::expected<void, Error> clear() override;
     std::expected<void, Error> upload(std::span<const std::byte> data, std::size_t offset) override;
     std::expected<void, Error> download(std::span<std::byte> destination, std::size_t offset) override;
 
     std::shared_ptr<VulkanDevice> device;
     Allocation memory;
+    std::size_t size = 0;
 };
 
 struct VulkanImage final : Image {
@@ -416,10 +435,13 @@ struct ShaderGroup {
 struct VulkanRayTracingLibrary final : RayTracingLibrary {
     ~VulkanRayTracingLibrary() override;
 
+    std::expected<void, Error> wait() override { return state.wait(); }
+
     std::shared_ptr<VulkanDevice> device;
     vk::Pipeline pipeline;
     std::vector<ShaderGroup> groups;
     bool usePipelineCache = true;
+    CompileState state;
 };
 
 struct LinkedPipeline {

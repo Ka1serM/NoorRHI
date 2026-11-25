@@ -2,8 +2,11 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <vector>
+
+#include <spirv/unified1/spirv.hpp11>
 
 #include "NoorRHI/Device/Device.h"
 #include "NoorRHI/Pipelines/Pipeline.h"
@@ -159,6 +162,26 @@ vk::PipelineColorBlendAttachmentState getBlendState(const BlendMode mode, const 
     return blend;
 }
 
+//! The changes that a callable shader needs to work with the slangc output and the NVIDIA driver.
+std::vector<std::uint32_t> fixCallable(const std::span<const std::byte> code) {
+    std::vector<std::uint32_t> words(code.size() / sizeof(std::uint32_t));
+    std::memcpy(words.data(), code.data(), words.size() * sizeof(std::uint32_t));
+    constexpr std::size_t header = 5;
+    for (std::size_t at = header; at < words.size();) {
+        const std::uint32_t count = words[at] >> 16;
+        if (count == 0 || at + count > words.size())
+            break;
+        const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
+        //! slangc counts the payload in space 0 and moves the bindless heap to the next set, so the descriptor sets go back to the bindless set 0.
+        if (op == spv::Op::OpDecorate && count == 4 && words[at + 2] == static_cast<std::uint32_t>(spv::Decoration::DescriptorSet))
+            words[at + 3] = 0;
+        //! The NVIDIA driver faults on calls that stay calls in a callable shader, so every function may inline.
+        if (op == spv::Op::OpFunction && count == 5)
+            words[at + 3] &= ~static_cast<std::uint32_t>(spv::FunctionControlMask::DontInline);
+        at += count;
+    }
+    return words;
+}
 }
 
 namespace Backend {
@@ -174,6 +197,10 @@ std::expected<vk::UniqueShaderModule, Error> createShaderModule(const VulkanDevi
     }
     if (code.empty() || code.size() % sizeof(std::uint32_t) != 0 || reinterpret_cast<std::uintptr_t>(code.data()) % alignof(std::uint32_t) != 0)
         return fail(ErrorCode::InvalidShader, "SPIR-V code must be a 4-byte aligned sequence of 32-bit words");
+    if (shader.stage == ShaderStage::Callable) {
+        const std::vector<std::uint32_t> words = fixCallable(code);
+        return checkVulkan(device.device->createShaderModuleUnique({{}, words.size() * sizeof(std::uint32_t), words.data()}), "vkCreateShaderModule");
+    }
     return checkVulkan(device.device->createShaderModuleUnique({{}, code.size(), reinterpret_cast<const std::uint32_t*>(code.data())}), "vkCreateShaderModule");
 }
 

@@ -1,3 +1,5 @@
+#include <format>
+
 #include "NoorRHI/Device/Device.h"
 #include "NoorRHI/Resources/Image.h"
 #include "NoorRHI/Vulkan/Vulkan.h"
@@ -38,7 +40,7 @@ std::expected<void, Error> allocateExternal(Backend::VulkanDevice& device, Backe
     if (memoryType == properties.memoryTypeCount)
         return fail(ErrorCode::OutOfMemory, "the device has no device-local memory type for an exportable image");
     vk::MemoryDedicatedAllocateInfo dedicated({image.image});
-    const vk::ExportMemoryAllocateInfo exportInfo(vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd, &dedicated);
+    const vk::ExportMemoryAllocateInfo exportInfo(Backend::externalMemoryHandle, &dedicated);
     std::expected<vk::DeviceMemory, Error> memory =
         Backend::checkVulkan(device.device->allocateMemory(vk::MemoryAllocateInfo(requirements.size, memoryType, &exportInfo)), "vkAllocateMemory");
     if (!memory)
@@ -79,8 +81,8 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     if (std::expected<void, Error> checked = Backend::checkImageDesc(desc); !checked)
         return checked;
     auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
-    if (external && !owner.externalMemoryFd)
-        return fail(ErrorCode::Unsupported, "the Vulkan device has no VK_KHR_external_memory_fd");
+    if (external && !owner.exportsMemory)
+        return fail(ErrorCode::Unsupported, std::format("the Vulkan device has no {}", Backend::externalMemoryExtension));
     const vk::FormatFeatureFlags features = owner.physicalDevice.getFormatProperties(Backend::getVulkanFormat(desc.format)).optimalTilingFeatures;
     if (depth && !(features & vk::FormatFeatureFlagBits::eDepthStencilAttachment))
         return fail(ErrorCode::Unsupported, "the Vulkan device cannot use this depth format as an attachment");
@@ -106,7 +108,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     result->height = desc.height;
     result->mipLevels = desc.mipLevels;
 
-    const vk::ExternalMemoryImageCreateInfo externalInfo(vk::ExternalMemoryHandleTypeFlagBits::eOpaqueFd);
+    const vk::ExternalMemoryImageCreateInfo externalInfo(Backend::externalMemoryHandle);
     const vk::ImageCreateInfo createInfo({}, vk::ImageType::e2D, result->format, {desc.width, desc.height, 1}, desc.mipLevels, 1,
                                          static_cast<vk::SampleCountFlagBits>(desc.samples), vk::ImageTiling::eOptimal, usageFlags, owner.getSharing(),
                                          owner.sharedFamilies, vk::ImageLayout::eUndefined, external ? &externalInfo : nullptr);
@@ -198,7 +200,7 @@ std::expected<void, Error> VulkanImage::upload(const std::span<const std::byte> 
     });
     if (!token)
         return std::unexpected(std::move(token.error()));
-    return {};
+    return device->limitUploads(*token, levels.size());
 }
 
 std::expected<void, Error> VulkanImage::download(const std::uint32_t x, const std::uint32_t y, const std::uint32_t regionWidth,

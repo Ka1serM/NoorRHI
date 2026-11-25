@@ -42,6 +42,14 @@ std::expected<void, Error> WebGpuBuffer::upload(const std::span<const std::byte>
     return {};
 }
 
+std::expected<void, Error> WebGpuBuffer::clear() {
+    const std::vector<std::byte> zeros(std::min<std::size_t>(alignUp(size, 4), std::size_t{1} << 20));
+    for (std::size_t offset = 0; offset < size; offset += zeros.size())
+        if (std::expected<void, Error> written = upload(std::span(zeros).first(std::min<std::size_t>(zeros.size(), alignUp(size, 4) - offset)), offset); !written)
+            return written;
+    return {};
+}
+
 std::expected<void, Error> WebGpuBuffer::download(const std::span<std::byte> destination, const std::size_t offset) {
     const std::uint64_t start = (address & addressOffsetMask) + offset;
     const std::uint64_t alignedStart = start & ~std::uint64_t{3};

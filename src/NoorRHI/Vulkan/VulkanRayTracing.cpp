@@ -285,6 +285,9 @@ std::expected<void, Error> Backend::VulkanAccelerationStructure::update(const Pt
 VulkanRayTracingLibrary::~VulkanRayTracingLibrary() {
     if (!device)
         return;
+    static_cast<void>(state.wait());
+    if (!pipeline)
+        return;
     device->retire([owner = device.get(), pipeline = this->pipeline] { owner->device->destroyPipeline(pipeline); });
 }
 
@@ -369,8 +372,9 @@ AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, const Ptr
     return std::move(*result);
 }
 
-RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface) {
-    VulkanDevice& owner = getVulkanDevice(device);
+//! The groups of a library are set before its compilation finishes, so a pipeline reads them after wait.
+std::expected<void, Error> compileLibrary(Backend::VulkanRayTracingLibrary& result, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface) {
+    Backend::VulkanDevice& owner = *result.device;
     ShaderGroups groups = collectGroups(owner, desc);
     if (groups.error)
         return std::unexpected(std::move(*groups.error));
@@ -388,15 +392,26 @@ RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device& device, const RayTr
     std::expected<vk::Pipeline, Error> pipeline = createPipeline(owner, info, owner.getPipelineCache(desc.usePipelineCache));
     if (!pipeline)
         return std::unexpected(std::move(pipeline.error()));
+    result.pipeline = *pipeline;
+    result.groups = std::move(groups.groups);
+    if (desc.usePipelineCache && owner.pipelineCache)
+        return owner.pipelineCache->save();
+    return {};
+}
+
+RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface,
+                                            const bool background) {
+    VulkanDevice& owner = getVulkanDevice(device);
     auto result = std::make_shared<VulkanRayTracingLibrary>();
     result->device = owner.shared_from_this();
-    result->pipeline = *pipeline;
     result->interface = interface;
-    result->groups = std::move(groups.groups);
     result->usePipelineCache = desc.usePipelineCache;
-    if (desc.usePipelineCache && owner.pipelineCache)
-        if (std::expected<void, Error> saved = owner.pipelineCache->save(); !saved)
-            return std::unexpected(std::move(saved.error()));
+    auto job = [&library = *result, desc, interface] { library.state.finish(library, compileLibrary(library, desc, interface)); };
+    if (!background) {
+        job();
+        return result;
+    }
+    owner.compile(std::move(job));
     return result;
 }
 

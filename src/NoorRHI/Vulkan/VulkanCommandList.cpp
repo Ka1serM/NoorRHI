@@ -335,7 +335,7 @@ void VulkanCommandList::beginTimestamp(TimestampQuery& query) {
         return;
     timestamp.queue = queue;
     pool.commands.resetQueryPool(timestamp.pool, 0, 2);
-    pool.commands.writeTimestamp2(vk::PipelineStageFlagBits2::eTopOfPipe, timestamp.pool, 0);
+    pool.commands.writeTimestamp2(vk::PipelineStageFlagBits2::eAllCommands, timestamp.pool, 0);
 }
 
 void VulkanCommandList::endTimestamp(TimestampQuery& query) {

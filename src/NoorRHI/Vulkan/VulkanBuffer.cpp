@@ -14,6 +14,7 @@ std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device
     result->device = owner.shared_from_this();
     result->memory = *memory;
     result->address = memory->address;
+    result->size = bytes;
     return result;
 }
 
@@ -28,6 +29,16 @@ std::expected<void, Error> VulkanBuffer::upload(const std::span<const std::byte>
             return static_cast<void>(list.check(false, staged.error().code, staged.error().message));
         list.synchronizeCopy({}, std::array{CopyRange{0, memory.address + offset, memory.address + offset + data.size()}});
         list.pool.commands.copyBuffer(staged->buffer, memory.buffer, vk::BufferCopy(staged->offset, memory.offset + offset, data.size()));
+    });
+    if (!token)
+        return std::unexpected(std::move(token.error()));
+    return device->limitUploads(*token, data.size());
+}
+
+std::expected<void, Error> VulkanBuffer::clear() {
+    std::expected<Token, Error> token = device->execute([&](VulkanCommandList& list) {
+        list.synchronizeCopy({}, std::array{CopyRange{0, memory.address, memory.address + size}});
+        list.pool.commands.fillBuffer(memory.buffer, memory.offset, (size + 3) / 4 * 4, 0);
     });
     if (!token)
         return std::unexpected(std::move(token.error()));

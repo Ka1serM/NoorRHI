@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -24,6 +25,17 @@ vk::Bool32 VKAPI_CALL printValidationMessage(const vk::DebugUtilsMessageSeverity
 
 bool hasExtension(const std::span<const vk::ExtensionProperties> extensions, const std::string_view name) {
     return std::ranges::any_of(extensions, [name](const vk::ExtensionProperties& extension) { return std::string_view(extension.extensionName) == name; });
+}
+
+std::expected<void, Error> addRequested(std::vector<const char*>& extensions, const std::span<const std::string> requested,
+                                        const std::span<const vk::ExtensionProperties> available, const std::string_view kind) {
+    for (const std::string& name : requested) {
+        if (!hasExtension(available, name))
+            return fail(ErrorCode::Unsupported, std::format("the Vulkan {} has no {}", kind, name));
+        if (std::ranges::none_of(extensions, [&name](const char* added) { return name == added; }))
+            extensions.push_back(name.c_str());
+    }
+    return {};
 }
 
 struct Capabilities {
@@ -326,7 +338,7 @@ std::expected<void, Error> VulkanDevice::open(const DeviceConfig& config) {
         return std::unexpected(std::move(probeSurface.error()));
     if (std::expected<void, Error> selected = selectPhysicalDevice(probeSurface->get()); !selected)
         return selected;
-    if (std::expected<void, Error> created = createDevice(probeSurface->get()); !created)
+    if (std::expected<void, Error> created = createDevice(config, probeSurface->get()); !created)
         return created;
     if (!config.pipelineDirectory.empty()) {
         pipelineCache.emplace();
@@ -370,6 +382,9 @@ std::expected<void, Error> VulkanDevice::createInstance(const DeviceConfig& conf
     debugLabels = hasExtension(*available, VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
     if (debugLabels)
         extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+    const std::vector<std::string> requested = config.extensions ? config.extensions->getInstanceExtensions() : std::vector<std::string>{};
+    if (std::expected<void, Error> added = addRequested(extensions, requested, *available, "instance"); !added)
+        return added;
 
     const std::string applicationName(config.applicationName);
     const vk::ApplicationInfo application(applicationName.c_str(), 1, "NoorRHI", 1, VK_API_VERSION_1_3);
@@ -432,6 +447,10 @@ std::expected<void, Error> VulkanDevice::selectPhysicalDevice(const vk::SurfaceK
     const vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
     info.api = GraphicsApi::Vulkan;
     info.name = properties.deviceName.data();
+    const vk::PhysicalDeviceMemoryProperties memory = physicalDevice.getMemoryProperties();
+    for (std::uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap)
+        if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)
+            info.memoryBytes = std::max<std::uint64_t>(info.memoryBytes, memory.memoryHeaps[heap].size);
     info.vendorId = properties.vendorID;
     info.deviceId = properties.deviceID;
     timestampPeriod = properties.limits.timestampPeriod;
@@ -454,7 +473,7 @@ std::expected<void, Error> VulkanDevice::selectPhysicalDevice(const vk::SurfaceK
     return {};
 }
 
-std::expected<void, Error> VulkanDevice::createDevice(const vk::SurfaceKHR probeSurface) {
+std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config, const vk::SurfaceKHR probeSurface) {
     const std::vector<vk::QueueFamilyProperties> families = physicalDevice.getQueueFamilyProperties();
     std::optional<std::uint32_t> family;
     for (std::uint32_t index = 0; index < families.size(); ++index) {
@@ -488,12 +507,12 @@ std::expected<void, Error> VulkanDevice::createDevice(const vk::SurfaceKHR probe
     std::vector<const char*> extensions;
     if (presentation)
         extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    externalMemoryFd = hasExtension(*available, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-    if (externalMemoryFd)
-        extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
-    externalSemaphoreFd = hasExtension(*available, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
-    if (externalSemaphoreFd)
-        extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    exportsMemory = hasExtension(*available, externalMemoryExtension);
+    if (exportsMemory)
+        extensions.push_back(externalMemoryExtension);
+    exportsSemaphores = hasExtension(*available, externalSemaphoreExtension);
+    if (exportsSemaphores)
+        extensions.push_back(externalSemaphoreExtension);
 
     vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceVulkan12Features> supported;
     physicalDevice.getFeatures2(&supported.get<vk::PhysicalDeviceFeatures2>());
@@ -594,6 +613,12 @@ std::expected<void, Error> VulkanDevice::createDevice(const vk::SurfaceKHR probe
         append(latestReadyFeatures);
         extensions.push_back(latestReadyExtension);
     }
+    const std::vector<std::string> requested =
+        config.extensions ? config.extensions->getDeviceExtensions(reinterpret_cast<std::uintptr_t>(static_cast<VkInstance>(*instance)),
+                                                                   reinterpret_cast<std::uintptr_t>(static_cast<VkPhysicalDevice>(physicalDevice)))
+                          : std::vector<std::string>{};
+    if (std::expected<void, Error> added = addRequested(extensions, requested, *available, "device"); !added)
+        return added;
 
     const vk::DeviceCreateInfo createInfo = vk::DeviceCreateInfo({}, queueInfos, {}, extensions).setPNext(&base);
     std::expected<vk::UniqueDevice, Error> created = checkVulkan(physicalDevice.createDeviceUnique(createInfo), "vkCreateDevice");
@@ -723,7 +748,7 @@ void VulkanDevice::recycle(QueueState& queue, InFlight&& done) {
     if (done.pool.pool && device->resetCommandPool(*done.pool.pool) == vk::Result::eSuccess)
         queue.freePools.push_back(std::move(done.pool));
     for (const ArgumentChunk& chunk : done.chunks)
-        if (chunk.memory.size == argumentChunkBytes)
+        if (chunk.memory.size == argumentChunkBytes && freeChunks.size() < maxFreeChunks)
             freeChunks.push_back(chunk.memory);
         else
             release(chunk.memory);
@@ -807,6 +832,18 @@ std::expected<Token, Error> VulkanDevice::execute(const std::function<void(Vulka
     if (!list->error)
         record(*list);
     return submit(*list, {}, {});
+}
+
+//! Waits when the uploads since the last wait reach a limit, so a large scene does not hold all its staging memory at the same time.
+std::expected<void, Error> VulkanDevice::limitUploads(const Token token, const std::size_t bytes) {
+    {
+        std::lock_guard lock(mutex);
+        uploadedBytes += bytes;
+        if (uploadedBytes < maxUploadBytes)
+            return {};
+        uploadedBytes = 0;
+    }
+    return wait(token);
 }
 
 std::expected<void, Error> VulkanDevice::download(const std::span<std::byte> destination,

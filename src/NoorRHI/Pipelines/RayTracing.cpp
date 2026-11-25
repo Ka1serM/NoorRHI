@@ -114,10 +114,25 @@ std::expected<void, Error> AccelerationStructure::update(const Ptr<InstanceRecor
 }
 
 std::expected<void, Error> RayTracingLibrary::open(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface) {
+    if (std::expected<void, Error> opened = openAsync(device, desc, interface, false); !opened)
+        return opened;
+    if (std::expected<void, Error> compiled = backend->wait(); !compiled) {
+        backend.reset();
+        return compiled;
+    }
+    return {};
+}
+
+std::expected<void, Error> RayTracingLibrary::openAsync(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface) {
+    return openAsync(device, desc, interface, true);
+}
+
+std::expected<void, Error> RayTracingLibrary::openAsync(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface,
+                                                        const bool background) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
     Backend::RayTracingLibraryResult opened =
-        usesHardware(device) ? Backend::openHardwareLibrary(device, desc, interface) : Backend::openSoftwareLibrary(device, desc, interface);
+        usesHardware(device) ? Backend::openHardwareLibrary(device, desc, interface, background) : Backend::openSoftwareLibrary(device, desc, interface);
     if (!opened)
         return std::unexpected(std::move(opened.error()));
     (*opened)->interface = interface;
@@ -125,8 +140,37 @@ std::expected<void, Error> RayTracingLibrary::open(Device& device, const RayTrac
     return {};
 }
 
+bool RayTracingLibrary::isReady() const {
+    if (!backend)
+        return false;
+    backend->poll();
+    return backend->ready;
+}
+
+std::expected<void, Error> RayTracingLibrary::wait() const {
+    if (!backend)
+        return fail(ErrorCode::InvalidState, "the ray tracing library is not open");
+    return backend->wait();
+}
+
 std::expected<void, Error> RayTracingPipeline::open(Device& device, const std::span<const RayTracingLibrary> libraries,
                                                     const std::span<const std::uint32_t> hitGroups) {
+    if (std::expected<void, Error> opened = openAsync(device, libraries, hitGroups, false); !opened)
+        return opened;
+    if (std::expected<void, Error> compiled = backend->wait(); !compiled) {
+        backend.reset();
+        return compiled;
+    }
+    return {};
+}
+
+std::expected<void, Error> RayTracingPipeline::openAsync(Device& device, const std::span<const RayTracingLibrary> libraries,
+                                                         const std::span<const std::uint32_t> hitGroups) {
+    return openAsync(device, libraries, hitGroups, true);
+}
+
+std::expected<void, Error> RayTracingPipeline::openAsync(Device& device, const std::span<const RayTracingLibrary> libraries,
+                                                         const std::span<const std::uint32_t> hitGroups, const bool background) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
     if (libraries.empty())
@@ -138,14 +182,26 @@ std::expected<void, Error> RayTracingPipeline::open(Device& device, const std::s
             return fail(ErrorCode::InvalidArgument, "a ray tracing library is not open");
         if (library.backend->interface != libraries.front().backend->interface)
             return fail(ErrorCode::InvalidArgument, "linked ray tracing libraries must share one interface");
+        if (std::expected<void, Error> compiled = library.backend->wait(); !compiled)
+            return compiled;
         backends.push_back(library.backend);
     }
-    Backend::RayTracingPipelineResult opened =
-        usesHardware(device) ? Backend::openHardwarePipeline(device, backends, hitGroups) : Backend::openSoftwarePipeline(device, backends, hitGroups);
+    Backend::RayTracingPipelineResult opened = usesHardware(device) ? Backend::openHardwarePipeline(device, backends, hitGroups)
+                                                                    : Backend::openSoftwarePipeline(device, backends, hitGroups, background);
     if (!opened)
         return std::unexpected(std::move(opened.error()));
     backend = std::move(*opened);
     return {};
+}
+
+bool RayTracingPipeline::isReady() const {
+    return backend && backend->isReady();
+}
+
+std::expected<void, Error> RayTracingPipeline::wait() const {
+    if (!backend)
+        return fail(ErrorCode::InvalidState, "the ray tracing pipeline is not open");
+    return backend->wait();
 }
 
 std::expected<void, Error> RayTracingPipeline::open(const RayTracingPipeline& linked, const std::span<const std::uint32_t> hitGroups) {

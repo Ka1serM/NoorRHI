@@ -2,6 +2,8 @@
 #include <bit>
 #include <cstring>
 #include <deque>
+#include <format>
+#include <span>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -388,6 +390,8 @@ std::expected<std::shared_ptr<SoftwareAccelerationStructure>, Error> openTopLeve
 }
 
 struct SoftwareRayTracingLibrary final : Backend::RayTracingLibrary {
+    std::expected<void, Error> wait() override { return {}; }
+
     RayTracingPipelineDesc desc;
 };
 
@@ -395,6 +399,8 @@ struct SoftwareRayTracingProgram {
     Device device;
     Shader source;
     std::deque<std::string> kernelNames;
+    //! The raygen modules with the callable shaders linked in.
+    std::deque<std::vector<std::byte>> linkedCode;
     std::vector<std::string_view> raygenNames;
     std::vector<ComputePipeline> raygenKernels;
     std::vector<std::uint32_t> misses;
@@ -415,10 +421,23 @@ struct SoftwareRayTracingPipeline final : Backend::RayTracingPipeline {
             std::memcpy(bytes.data() + sizeof(RayLaunch), arguments.data(), arguments.size());
         const auto groups = [](const std::uint32_t count, const std::uint32_t groupSize) { return count / groupSize + (count % groupSize != 0); };
         const ComputePipeline& kernel = program->raygenKernels[static_cast<std::size_t>(found - program->raygenNames.begin())];
+        if (!list.check(kernel.isReady(), ErrorCode::InvalidState, "the ray tracing pipeline is still compiling or failed to compile"))
+            return;
         list.dispatch(*kernel.getBackend(), {groups(size.x, raygenGroupSize.x), groups(size.y, raygenGroupSize.y), groups(size.z, raygenGroupSize.z)}, bytes);
     }
 
     Backend::RayTracingPipelineResult relink(const std::span<const std::uint32_t> selected) const override;
+
+    bool isReady() const override {
+        return std::ranges::all_of(program->raygenKernels, [](const ComputePipeline& kernel) { return kernel.isReady(); });
+    }
+
+    std::expected<void, Error> wait() const override {
+        for (const ComputePipeline& kernel : program->raygenKernels)
+            if (std::expected<void, Error> compiled = kernel.wait(); !compiled)
+                return compiled;
+        return {};
+    }
 
     std::shared_ptr<const SoftwareRayTracingProgram> program;
     Buffer<std::uint32_t> table;
@@ -450,6 +469,32 @@ Backend::RayTracingPipelineResult openPipeline(std::shared_ptr<const SoftwareRay
 
 Backend::RayTracingPipelineResult SoftwareRayTracingPipeline::relink(const std::span<const std::uint32_t> selected) const {
     return openPipeline(program, selected);
+}
+
+//! Links the callable donors into the raygen module code, so that callShader(index) calls callable index; a callable that a pipeline names twice links once.
+std::expected<std::vector<std::byte>, Error> linkCallables(const std::span<const std::byte> code, const std::span<const Shader> callables,
+                                                           const std::size_t variant) {
+    std::deque<std::string> names;
+    std::deque<std::string> donorNames;
+    std::vector<Backend::LinkedFunction> functions;
+    std::vector<std::size_t> firsts;
+    std::vector<std::string_view> callees;
+    for (std::size_t index = 0; index < callables.size(); ++index) {
+        const Shader& callable = callables[index];
+        const std::span<const std::byte> donor = callable.code[variant];
+        const auto same = std::ranges::find_if(firsts, [&](const std::size_t first) {
+            return callables[first].code[variant].data() == donor.data() && callables[first].entryPoint == callable.entryPoint;
+        });
+        if (same != firsts.end()) {
+            callees.push_back(functions[static_cast<std::size_t>(same - firsts.begin())].name);
+            continue;
+        }
+        const std::string& name = names.emplace_back(std::format("noorrhi_link{}_{}", index, callable.entryPoint));
+        functions.push_back({name, donor, donorNames.emplace_back("noorrhi_callable_" + std::string(callable.entryPoint))});
+        firsts.push_back(index);
+        callees.push_back(name);
+    }
+    return Backend::linkFunctions(code, functions, "noorrhi_callable", callees);
 }
 
 std::uint32_t getShaderIndex(const std::span<const Shader> shaders, const std::size_t index) {
@@ -497,9 +542,9 @@ AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, const Ptr
 }
 
 RayTracingLibraryResult openSoftwareLibrary(NoorRHI::Device&, const RayTracingPipelineDesc& desc, const RayTracingInterface&) {
-    if (!desc.intersection.empty() || !desc.callable.empty())
-        return fail(ErrorCode::Unsupported, "software ray tracing has no intersection or callable shaders");
-    if (desc.raygen.empty() && desc.miss.empty() && desc.closestHit.empty() && desc.anyHit.empty())
+    if (!desc.intersection.empty())
+        return fail(ErrorCode::Unsupported, "software ray tracing has no intersection shaders");
+    if (desc.raygen.empty() && desc.miss.empty() && desc.closestHit.empty() && desc.anyHit.empty() && desc.callable.empty())
         return fail(ErrorCode::InvalidArgument, "a ray tracing library needs at least one shader group");
     const auto check = [](const std::span<const Shader> shaders, const ShaderStage stage, const bool optional) -> std::expected<void, Error> {
         for (const Shader& shader : shaders) {
@@ -513,20 +558,24 @@ RayTracingLibraryResult openSoftwareLibrary(NoorRHI::Device&, const RayTracingPi
     for (const auto& [shaders, stage, optional] : {std::tuple(std::span<const Shader>(desc.raygen), ShaderStage::RayGeneration, false),
                                                    std::tuple(std::span<const Shader>(desc.miss), ShaderStage::Miss, false),
                                                    std::tuple(std::span<const Shader>(desc.closestHit), ShaderStage::ClosestHit, true),
-                                                   std::tuple(std::span<const Shader>(desc.anyHit), ShaderStage::AnyHit, true)})
+                                                   std::tuple(std::span<const Shader>(desc.anyHit), ShaderStage::AnyHit, true),
+                                                   std::tuple(std::span<const Shader>(desc.callable), ShaderStage::Callable, false)})
         if (std::expected<void, Error> checked = check(shaders, stage, optional); !checked)
             return std::unexpected(std::move(checked.error()));
     auto result = std::make_shared<SoftwareRayTracingLibrary>();
     result->desc = desc;
+    result->ready = true;
     return result;
 }
 
 RayTracingPipelineResult openSoftwarePipeline(NoorRHI::Device& device, const std::span<const std::shared_ptr<RayTracingLibrary>> libraries,
-                                              const std::span<const std::uint32_t> hitGroups) {
+                                              const std::span<const std::uint32_t> hitGroups, const bool background) {
     auto program = std::make_shared<SoftwareRayTracingProgram>();
     program->device = device;
+    std::vector<Shader> callables;
     for (const std::shared_ptr<RayTracingLibrary>& library : libraries) {
         const RayTracingPipelineDesc& desc = static_cast<const SoftwareRayTracingLibrary&>(*library).desc;
+        callables.insert(callables.end(), desc.callable.begin(), desc.callable.end());
         for (const std::vector<Shader>* shaders : {&desc.raygen, &desc.miss, &desc.closestHit, &desc.anyHit})
             for (const Shader& shader : *shaders) {
                 if (!shader)
@@ -548,15 +597,26 @@ RayTracingPipelineResult openSoftwarePipeline(NoorRHI::Device& device, const std
         return fail(ErrorCode::InvalidArgument, "a ray tracing pipeline needs a ray generation shader");
     for (const std::string_view name : program->raygenNames) {
         const std::string& kernelName = program->kernelNames.emplace_back("noorrhi_raygen_" + std::string(name));
-        const std::array<std::span<const std::byte>, 4>& code = program->source.code;
+        const std::array<std::span<const std::byte>, 4>& source = program->source.code;
+        std::array<std::span<const std::byte>, 4> code = source;
+        for (const std::size_t variant : {std::size_t{0}, std::size_t{2}}) {
+            if (callables.empty() || (variant == 2 && source[2].data() == source[0].data()))
+                continue;
+            std::expected<std::vector<std::byte>, Error> linked = linkCallables(source[variant], callables, variant);
+            if (!linked)
+                return std::unexpected(std::move(linked.error()));
+            code[variant] = program->linkedCode.emplace_back(std::move(*linked));
+        }
+        if (source[2].data() == source[0].data())
+            code[2] = code[0];
         const Shader kernelShader{
             .code = {code[0], code[0], code[2], code[2]}, .entryPoint = kernelName, .stage = ShaderStage::Compute, .threadGroupSize = raygenGroupSize};
-        if (std::expected<void, Error> opened = program->raygenKernels.emplace_back().open(device, kernelShader); !opened)
+        NoorRHI::ComputePipeline& kernel = program->raygenKernels.emplace_back();
+        if (std::expected<void, Error> opened = background ? kernel.openAsync(device, kernelShader) : kernel.open(device, kernelShader); !opened)
             return std::unexpected(std::move(opened.error()));
     }
     return openPipeline(std::move(program), hitGroups);
 }
-
 }
 
 }

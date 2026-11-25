@@ -12,6 +12,10 @@ std::expected<void, Error> uploadBuffer(Buffer& buffer, const void* data, const 
     return buffer.upload(std::span(static_cast<const std::byte*>(data), bytes), offset);
 }
 
+std::expected<void, Error> clearBuffer(Buffer& buffer) {
+    return buffer.clear();
+}
+
 std::expected<void, Error> downloadBuffer(const Buffer& buffer, void* data, const std::size_t bytes, const std::size_t offset) {
     return const_cast<Buffer&>(buffer).download(std::span(static_cast<std::byte*>(data), bytes), offset);
 }

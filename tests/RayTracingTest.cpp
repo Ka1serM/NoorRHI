@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "CallTypes.h"
+#include "CallableCaller.slang.h"
+#include "CallableShaders.slang.h"
 #include "HitFilter.slang.h"
 #include "RayGrid.slang.h"
 #include "RayQuery.slang.h"
@@ -115,6 +118,31 @@ TEST_CASE("ray tracing hits a triangle in an acceleration structure and follows 
     hits = trace(*device, relinked, output, scene.tlas);
     REQUIRE_OK(hits);
     checkTriangle(*hits);
+}
+
+TEST_CASE("callShader runs the callable shaders of another library by pipeline index") {
+    Device* device = Test::getDevice();
+    REQUIRE(device);
+    const RayTracingInterface interface{.maxPayloadSize = sizeof(CallTypes::Payload)};
+    std::array<RayTracingLibrary, 2> libraries;
+    REQUIRE_OK(libraries[0].open(*device, {.raygen = {CallableCaller::callerMain}}, interface));
+    REQUIRE_OK(libraries[1].openAsync(*device, {.callable = {CallableShaders::tripleValue, CallableShaders::squareValue}}, interface));
+    REQUIRE_OK(libraries[1].wait());
+    CHECK(libraries[1].isReady());
+    RayTracingPipeline pipeline;
+    REQUIRE_OK(pipeline.openAsync(*device, libraries, {}));
+    REQUIRE_OK(pipeline.wait());
+    CHECK(pipeline.isReady());
+
+    Buffer<std::uint32_t> output;
+    REQUIRE_OK(output.open(*device, width * height));
+    CommandList list(*device);
+    list.traceRays(pipeline, CallableCaller::callerMain, {width, height}, CallTypes::Arguments{output.getPtr(), width});
+    std::expected<std::vector<std::uint32_t>, Error> values = finish(*device, std::move(list), output);
+    REQUIRE_OK(values);
+    for (std::uint32_t y = 0; y < height; ++y)
+        for (std::uint32_t x = 0; x < width; ++x)
+            CHECK((*values)[y * width + x] == (x % 2 == 0 ? x * 3 + 1 + y * 100 : x * x + y * 1000));
 }
 
 TEST_CASE("inline ray queries in a compute shader hit the same triangle") {

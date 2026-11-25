@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <charconv>
 #include <format>
+#include <optional>
+#include <set>
 
 namespace NoorRHI {
 
@@ -35,12 +37,11 @@ std::string_view baseName(const std::string_view name) {
 
 std::size_t findBlockEnd(const std::string_view source, const std::size_t from) {
     std::size_t depth = 0;
-    for (std::size_t index = source.find('{', from); index < source.size(); ++index) {
+    for (std::size_t index = source.find('{', from); index < source.size(); ++index)
         if (source[index] == '{')
             ++depth;
         else if (source[index] == '}' && --depth == 0)
             return index + 1;
-    }
     return std::string_view::npos;
 }
 
@@ -70,6 +71,315 @@ std::string renameIdentifiers(const std::string_view source, const Lookup& looku
     return result;
 }
 
+enum class ItemKind : std::uint8_t { Function, Struct, Binding, Variable, Constant };
+
+//! A global declaration; key is the binding attributes of a binding and the address space of a variable.
+struct Item {
+    ItemKind kind = ItemKind::Function;
+    std::string_view name;
+    std::string_view text;
+    std::string_view key;
+};
+
+std::size_t skipSpaces(const std::string_view source, std::size_t position) {
+    while (position < source.size() && source[position] == ' ')
+        ++position;
+    return position;
+}
+
+std::vector<Item> parseItems(const std::string_view source) {
+    std::vector<Item> items;
+    for (std::size_t line = 0; line < source.size();) {
+        const std::string_view rest = source.substr(line);
+        std::size_t end = std::min(source.find('\n', line), source.size());
+        Item item;
+        if (rest.starts_with("fn ") || rest.starts_with("struct ")) {
+            const bool function = rest.starts_with("fn ");
+            item.kind = function ? ItemKind::Function : ItemKind::Struct;
+            item.name = identifierAt(source, line + (function ? 3 : 7));
+            const std::size_t block = findBlockEnd(source, line);
+            if (block == std::string_view::npos)
+                break;
+            end = std::min(source.find('\n', block), source.size());
+        } else if (rest.starts_with("@binding(") && rest.find(" var") < end - line) {
+            item.kind = ItemKind::Binding;
+            const std::size_t variable = rest.find(" var");
+            item.key = rest.substr(0, variable);
+            std::size_t position = line + variable + 4;
+            if (position < source.size() && source[position] == '<')
+                position = source.find('>', position) + 1;
+            item.name = identifierAt(source, skipSpaces(source, position));
+        } else if (rest.starts_with("var<")) {
+            item.kind = ItemKind::Variable;
+            const std::size_t close = rest.find('>');
+            item.key = rest.substr(0, close + 1);
+            item.name = identifierAt(source, skipSpaces(source, line + close + 1));
+        } else if (rest.starts_with("const ") || rest.starts_with("alias ") || rest.starts_with("override ")) {
+            item.kind = ItemKind::Constant;
+            item.name = identifierAt(source, skipSpaces(source, line + rest.find(' ')));
+        }
+        if (!item.name.empty()) {
+            item.text = source.substr(line, end - line);
+            items.push_back(item);
+        }
+        line = end + 1;
+    }
+    return items;
+}
+
+std::string_view trim(std::string_view text) {
+    while (!text.empty() && (text.front() == ' ' || text.front() == '\n' || text.front() == '\r' || text.front() == '\t'))
+        text.remove_prefix(1);
+    while (!text.empty() && (text.back() == ' ' || text.back() == '\n' || text.back() == '\r' || text.back() == '\t' || text.back() == ','))
+        text.remove_suffix(1);
+    return text;
+}
+
+//! The parts of text between the commas outside of brackets.
+std::vector<std::string_view> splitList(const std::string_view text) {
+    std::vector<std::string_view> parts;
+    std::size_t depth = 0;
+    std::size_t begin = 0;
+    for (std::size_t index = 0; index <= text.size(); ++index) {
+        const char c = index < text.size() ? text[index] : ',';
+        if (c == '(' || c == '<' || c == '[')
+            ++depth;
+        else if ((c == ')' || c == '>' || c == ']') && depth > 0)
+            --depth;
+        else if (c == ',' && depth == 0) {
+            if (const std::string_view part = trim(text.substr(begin, index - begin)); !part.empty())
+                parts.push_back(part);
+            begin = index + 1;
+        }
+    }
+    return parts;
+}
+
+//! A name and type pair of a parameter or a struct field, without the attributes before the name.
+struct Typed {
+    std::string_view name;
+    std::string_view type;
+};
+
+std::optional<Typed> parseTyped(std::string_view text) {
+    while (text.starts_with('@')) {
+        std::size_t position = 1 + identifierAt(text, 1).size();
+        if (position < text.size() && text[position] == '(')
+            position = text.find(')', position) + 1;
+        text = trim(text.substr(position));
+    }
+    const std::size_t colon = text.find(':');
+    if (colon == std::string_view::npos)
+        return std::nullopt;
+    return Typed{trim(text.substr(0, colon)), trim(text.substr(colon + 1))};
+}
+
+//! The parameters and the result type of a function declaration.
+struct Signature {
+    std::vector<Typed> parameters;
+    std::string_view result;
+    std::size_t body = 0;
+};
+
+std::optional<Signature> parseSignature(const std::string_view text) {
+    const std::size_t open = text.find('(');
+    std::size_t close = open;
+    for (std::size_t depth = 0; close < text.size(); ++close)
+        if (text[close] == '(')
+            ++depth;
+        else if (text[close] == ')' && --depth == 0)
+            break;
+    const std::size_t body = text.find('{', close);
+    if (open == std::string_view::npos || close >= text.size() || body == std::string_view::npos)
+        return std::nullopt;
+    Signature signature;
+    for (const std::string_view part : splitList(text.substr(open + 1, close - open - 1))) {
+        const std::optional<Typed> parameter = parseTyped(part);
+        if (!parameter)
+            return std::nullopt;
+        signature.parameters.push_back(*parameter);
+    }
+    const std::string_view tail = trim(text.substr(close + 1, body - close - 1));
+    signature.result = tail.starts_with("->") ? trim(tail.substr(2)) : std::string_view();
+    signature.body = body;
+    return signature;
+}
+
+std::vector<Typed> parseFields(const std::string_view text) {
+    const std::size_t open = text.find('{');
+    const std::size_t close = text.rfind('}');
+    std::vector<Typed> fields;
+    if (open == std::string_view::npos || close == std::string_view::npos)
+        return fields;
+    for (const std::string_view part : splitList(text.substr(open + 1, close - open - 1)))
+        if (const std::optional<Typed> field = parseTyped(part))
+            fields.push_back(*field);
+    return fields;
+}
+
+std::string withoutSpaces(const std::string_view text) {
+    std::string result;
+    for (const char c : text)
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t')
+            result += c;
+    return result;
+}
+
+//! Links the declarations of a donor module into a host module; renamed holds the host name of each donor declaration that is used.
+class Linker {
+public:
+    Linker(const std::string_view host, const std::string_view donor, std::string prefix) : hostItems(parseItems(host)), prefix(std::move(prefix)) {
+        for (const Item& item : parseItems(donor))
+            donorItems.emplace(item.name, item);
+    }
+
+    void rename(const std::string_view donorName, std::string hostName) { names.emplace(donorName, std::move(hostName)); }
+
+    std::expected<std::string, Error> resolve(const std::string_view name) {
+        if (const auto found = names.find(name); found != names.end() && (done.contains(name) || active.contains(name)))
+            return found->second;
+        const auto item = donorItems.find(name);
+        if (item == donorItems.end())
+            return fail(ErrorCode::InvalidShader, std::format("The donor has no declaration {}.", name));
+        if (!active.insert(name).second)
+            return fail(ErrorCode::InvalidShader, std::format("The donor declaration {} is recursive.", name));
+        if (!names.contains(name)) {
+            std::expected<std::optional<std::string>, Error> linked = findHost(item->second);
+            if (!linked)
+                return std::unexpected(std::move(linked.error()));
+            if (*linked) {
+                active.erase(name);
+                done.insert(name);
+                names.emplace(name, **linked);
+                return **linked;
+            }
+            names.emplace(name, std::format("{}_{}", prefix, name));
+        }
+        std::expected<std::string, Error> text = renameText(item->second.text);
+        active.erase(name);
+        done.insert(name);
+        if (!text)
+            return text;
+        if (item->second.kind == ItemKind::Struct)
+            for (const Typed& field : parseFields(item->second.text))
+                keptFields.insert(field.name);
+        copies += *text;
+        copies += "\n\n";
+        return names.at(name);
+    }
+
+    std::expected<std::string, Error> finish() {
+        for (const std::string_view field : keptFields)
+            if (const auto found = fields.find(field); found != fields.end() && found->second != field)
+                return fail(ErrorCode::InvalidShader, std::format("The donor field {} has two host names.", field));
+        return std::move(copies);
+    }
+
+private:
+    std::expected<std::string, Error> renameText(const std::string_view source) {
+        std::string result;
+        result.reserve(source.size());
+        for (std::size_t index = 0; index < source.size();) {
+            if (!isIdentifierStart(source[index])) {
+                const bool number = source[index] >= '0' && source[index] <= '9';
+                const std::size_t end = number ? index + identifierAt(source, index).size() : index + 1;
+                result.append(source.substr(index, end - index));
+                index = end;
+                continue;
+            }
+            const std::string_view word = identifierAt(source, index);
+            index += word.size();
+            if (!result.empty() && result.back() == '.') {
+                const auto field = fields.find(word);
+                result += field == fields.end() ? word : field->second;
+                continue;
+            }
+            if (!donorItems.contains(word)) {
+                result += word;
+                continue;
+            }
+            std::expected<std::string, Error> mapped = resolve(word);
+            if (!mapped)
+                return mapped;
+            result += *mapped;
+        }
+        return result;
+    }
+
+    std::expected<bool, Error> sameType(const std::string_view donorType, const std::string_view hostType) {
+        std::expected<std::string, Error> renamed = renameText(donorType);
+        if (!renamed)
+            return std::unexpected(std::move(renamed.error()));
+        return withoutSpaces(*renamed) == withoutSpaces(hostType);
+    }
+
+    std::expected<std::optional<std::string>, Error> findHost(const Item& item) {
+        for (const Item& host : hostItems) {
+            if (host.kind != item.kind)
+                continue;
+            if (item.kind == ItemKind::Binding) {
+                if (host.key == item.key)
+                    return std::string(host.name);
+                continue;
+            }
+            if (baseName(host.name) != baseName(item.name) || host.key != item.key)
+                continue;
+            std::expected<bool, Error> same = matches(item, host);
+            if (!same)
+                return std::unexpected(std::move(same.error()));
+            if (*same)
+                return std::string(host.name);
+        }
+        return std::nullopt;
+    }
+
+    std::expected<bool, Error> matches(const Item& item, const Item& host) {
+        if (item.kind == ItemKind::Struct) {
+            const std::vector<Typed> donorFields = parseFields(item.text);
+            const std::vector<Typed> hostFields = parseFields(host.text);
+            if (donorFields.size() != hostFields.size())
+                return false;
+            for (std::size_t index = 0; index < donorFields.size(); ++index) {
+                if (baseName(donorFields[index].name) != baseName(hostFields[index].name))
+                    return false;
+                std::expected<bool, Error> same = sameType(donorFields[index].type, hostFields[index].type);
+                if (!same || !*same)
+                    return same;
+            }
+            for (std::size_t index = 0; index < donorFields.size(); ++index) {
+                const auto [found, added] = fields.emplace(donorFields[index].name, hostFields[index].name);
+                if (!added && found->second != hostFields[index].name)
+                    return fail(ErrorCode::InvalidShader, std::format("The donor field {} has two host names.", donorFields[index].name));
+            }
+            return true;
+        }
+        if (item.kind == ItemKind::Function) {
+            const std::optional<Signature> donorSignature = parseSignature(item.text);
+            const std::optional<Signature> hostSignature = parseSignature(host.text);
+            if (!donorSignature || !hostSignature || donorSignature->parameters.size() != hostSignature->parameters.size())
+                return false;
+            for (std::size_t index = 0; index < donorSignature->parameters.size(); ++index) {
+                std::expected<bool, Error> same = sameType(donorSignature->parameters[index].type, hostSignature->parameters[index].type);
+                if (!same || !*same)
+                    return same;
+            }
+            return sameType(donorSignature->result, hostSignature->result);
+        }
+        const std::size_t donorName = item.text.find(item.name);
+        const std::size_t hostName = host.text.find(host.name);
+        return sameType(item.text.substr(donorName + item.name.size()), host.text.substr(hostName + host.name.size()));
+    }
+
+    std::vector<Item> hostItems;
+    std::unordered_map<std::string_view, Item> donorItems;
+    std::string prefix;
+    std::unordered_map<std::string_view, std::string> names;
+    std::unordered_map<std::string_view, std::string_view> fields;
+    std::set<std::string_view> keptFields;
+    std::set<std::string_view> active;
+    std::set<std::string_view> done;
+    std::string copies;
+};
 }
 
 std::unordered_map<std::string_view, WgslModule::Definition> WgslModule::indexDefinitions() const {
@@ -179,4 +489,54 @@ std::expected<void, Error> WgslModule::replaceFunction(const std::string_view na
     return {};
 }
 
+std::expected<void, Error> WgslModule::addFunction(const std::string_view name, const std::string_view donor, const std::string_view donorName) {
+    if (baseName(name) != name)
+        return fail(ErrorCode::InvalidArgument, std::format("The function name {} ends in an underscore and digits.", name));
+    const std::vector<Item> hostItems = parseItems(text);
+    if (std::ranges::any_of(hostItems, [&](const Item& item) { return baseName(item.name) == name; }))
+        return fail(ErrorCode::InvalidShader, std::format("The shader already has a declaration {}.", name));
+    const std::vector<Item> donorItems = parseItems(donor);
+    const auto source = std::ranges::find_if(
+        donorItems, [&](const Item& item) { return item.kind == ItemKind::Function && (item.name == donorName || baseName(item.name) == donorName); });
+    if (source == donorItems.end())
+        return fail(ErrorCode::InvalidShader, std::format("The donor has no function {}.", donorName));
+    Linker linker(text, donor, std::string(name));
+    linker.rename(source->name, std::string(name));
+    if (std::expected<std::string, Error> copied = linker.resolve(source->name); !copied)
+        return std::unexpected(std::move(copied.error()));
+    std::expected<std::string, Error> copies = linker.finish();
+    if (!copies)
+        return std::unexpected(std::move(copies.error()));
+    text += "\n";
+    text += *copies;
+    return {};
+}
+
+std::expected<void, Error> WgslModule::writeSwitch(const std::string_view name, const std::span<const std::string_view> callees) {
+    const std::vector<Item> items = parseItems(text);
+    const auto host =
+        std::ranges::find_if(items, [&](const Item& item) { return item.kind == ItemKind::Function && (item.name == name || baseName(item.name) == name); });
+    if (host == items.end())
+        return fail(ErrorCode::InvalidShader, std::format("The shader has no function {} to replace.", name));
+    const std::optional<Signature> signature = parseSignature(host->text);
+    if (!signature || signature->parameters.size() != 2 || withoutSpaces(signature->parameters[1].type) != withoutSpaces(signature->result))
+        return fail(ErrorCode::InvalidShader, std::format("The function {} does not take an index and a payload of its result type.", name));
+    const std::string payload(signature->parameters[1].name);
+    std::string body = std::format("{{\n    switch {} {{\n", signature->parameters[0].name);
+    for (std::size_t index = 0; index < callees.size(); ++index) {
+        const auto callee = std::ranges::find_if(items, [&](const Item& item) { return item.kind == ItemKind::Function && item.name == callees[index]; });
+        const std::optional<Signature> calleeSignature = callee == items.end() ? std::nullopt : parseSignature(callee->text);
+        if (!calleeSignature || calleeSignature->parameters.size() != 1
+            || withoutSpaces(calleeSignature->parameters[0].type) != withoutSpaces(signature->result)
+            || withoutSpaces(calleeSignature->result) != withoutSpaces(signature->result))
+            return fail(ErrorCode::InvalidShader, std::format("The shader has no function {} that takes the payload of {}.", callees[index], name));
+        body += std::format("    case {}u: {{\n        return {}({});\n    }}\n", index, callees[index], payload);
+    }
+    body += std::format("    default: {{\n        return {};\n    }}\n    }}\n}}", payload);
+    const std::size_t begin = static_cast<std::size_t>(host->text.data() - text.data());
+    const std::size_t end = begin + host->text.size();
+    const std::size_t bodyBegin = begin + signature->body;
+    text.replace(bodyBegin, end - bodyBegin, body);
+    return {};
+}
 }

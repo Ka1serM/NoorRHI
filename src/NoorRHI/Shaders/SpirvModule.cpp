@@ -76,6 +76,16 @@ bool isTypeOrConstant(const spv::Op op) {
     }
 }
 
+//! The decorations of an id without their target, so that the decorations of two ids compare.
+template <class Instruction>
+std::vector<std::pair<spv::Op, std::vector<std::uint32_t>>> annotationKeys(const std::vector<Instruction>& items) {
+    std::vector<std::pair<spv::Op, std::vector<std::uint32_t>>> keys;
+    for (const Instruction& item : items)
+        keys.emplace_back(item.op, std::vector<std::uint32_t>(item.operands.begin() + 1, item.operands.end()));
+    std::ranges::sort(keys);
+    return keys;
+}
+
 std::string_view withoutSuffix(const std::string_view name) {
     const std::size_t underscore = name.rfind('_');
     if (underscore == std::string_view::npos || underscore + 1 == name.size())
@@ -346,12 +356,11 @@ std::expected<void, Error> SpirvModule::lowerSwitchBreak(const SwitchBreak& foun
 
 std::vector<SpirvModule::Block> SpirvModule::blocks() const {
     std::vector<Block> result;
-    for (std::size_t index = 0; index < instructions.size(); ++index) {
+    for (std::size_t index = 0; index < instructions.size(); ++index)
         if (instructions[index].op == spv::Op::OpLabel)
             result.push_back({instructions[index].operands[0], index, 0});
         else if (isTerminator(instructions[index].op) && !result.empty())
             result.back().end = index;
-    }
     return result;
 }
 
@@ -903,6 +912,109 @@ std::expected<void, Error> SpirvModule::replaceFunction(const std::string_view f
     return {};
 }
 
+std::expected<void, Error> SpirvModule::addFunction(const std::string_view functionName, const std::span<const std::uint32_t> words,
+                                                    const std::string_view donorName) {
+    SpirvModule donor;
+    if (std::expected<void, Error> read = donor.read(words); !read)
+        return read;
+    if (function(functionName) != 0)
+        return fail(ErrorCode::InvalidShader, std::format("The shader already has a function {}.", functionName));
+    const std::uint32_t source = donor.function(donorName);
+    if (source == 0)
+        return fail(ErrorCode::InvalidShader, std::format("The donor module has no function {}.", donorName));
+    Merge merge{donor, {}, {}, {}, {}};
+    mergeCapabilities(donor);
+    const std::uint32_t fresh = newId();
+    merge.ids[source] = fresh;
+    merge.copies.push_back(source);
+    std::vector<Instruction> copies;
+    while (!merge.copies.empty()) {
+        const std::uint32_t copy = merge.copies.back();
+        merge.copies.pop_back();
+        std::expected<std::vector<Instruction>, Error> copied = mergeBody(merge, copy, false, {});
+        if (!copied)
+            return std::unexpected(std::move(copied.error()));
+        std::ranges::move(*copied, std::back_inserter(copies));
+    }
+    std::ranges::move(copies, std::back_inserter(instructions));
+    for (Instruction& annotation : merge.annotations)
+        addAnnotation(std::move(annotation));
+    std::vector<std::uint32_t> operands = literalString(functionName);
+    operands.insert(operands.begin(), fresh);
+    const auto last = std::ranges::find_if(instructions.rbegin(), instructions.rend(),
+                                           [](const Instruction& item) { return item.op == spv::Op::OpName || item.op == spv::Op::OpMemberName; });
+    const auto position =
+        last == instructions.rend() ? std::ranges::find_if(instructions, [](const Instruction& item) { return isAnnotation(item.op); }) : last.base();
+    instructions.insert(position, {spv::Op::OpName, std::move(operands)});
+    return {};
+}
+
+std::expected<void, Error> SpirvModule::writeSwitch(const std::string_view functionName, const std::span<const std::string_view> callees) {
+    const std::uint32_t host = function(functionName);
+    if (host == 0)
+        return fail(ErrorCode::InvalidShader, std::format("The shader has no function {} to replace.", functionName));
+    const Instruction* signature = definition(definition(host)->operands[3]);
+    if (signature->operands.size() != 4)
+        return fail(ErrorCode::InvalidShader, std::format("The function {} does not take an index and a payload.", functionName));
+    const std::uint32_t result = signature->operands[1];
+    const std::uint32_t payloadType = signature->operands[3];
+    const Instruction* payloadDefinition = definition(payloadType);
+    const bool pointer = payloadDefinition->op == spv::Op::OpTypePointer;
+    if (!pointer && payloadType != result)
+        return fail(ErrorCode::InvalidShader, std::format("The payload of {} is not the result type.", functionName));
+    if (pointer && payloadDefinition->operands[2] != result)
+        return fail(ErrorCode::InvalidShader, std::format("The payload of {} does not point to the result type.", functionName));
+    const std::uint32_t calleeType = type(spv::Op::OpTypeFunction, {result, payloadType});
+    std::vector<std::uint32_t> targets;
+    for (const std::string_view callee : callees) {
+        const std::uint32_t target = function(callee, calleeType);
+        if (target == 0)
+            return fail(ErrorCode::InvalidShader, std::format("The shader has no function {} that takes the payload of {}.", callee, functionName));
+        targets.push_back(target);
+    }
+
+    const auto [begin, end] = functionRange(host);
+    const std::uint32_t index = instructions[begin + 1].operands[1];
+    const std::uint32_t payload = instructions[begin + 2].operands[1];
+    std::set<std::uint32_t> removed;
+    for (std::size_t position = begin + 3; position < end; ++position)
+        if (const std::uint32_t id = resultId(instructions[position]))
+            removed.insert(id);
+    const std::uint32_t merge = newId();
+    const std::uint32_t fallback = newId();
+    std::vector<Instruction> body{{spv::Op::OpLabel, {newId()}}, {spv::Op::OpSelectionMerge, {merge, 0}}};
+    Instruction branch{spv::Op::OpSwitch, {index, fallback}};
+    std::vector<Instruction> cases;
+    for (std::size_t item = 0; item < targets.size(); ++item) {
+        const std::uint32_t label = newId();
+        const std::uint32_t value = newId();
+        branch.operands.insert(branch.operands.end(), {static_cast<std::uint32_t>(item), label});
+        cases.push_back({spv::Op::OpLabel, {label}});
+        cases.push_back({spv::Op::OpFunctionCall, {result, value, targets[item], payload}});
+        cases.push_back({spv::Op::OpReturnValue, {value}});
+    }
+    body.push_back(std::move(branch));
+    std::ranges::move(cases, std::back_inserter(body));
+    body.push_back({spv::Op::OpLabel, {fallback}});
+    if (pointer) {
+        const std::uint32_t loaded = newId();
+        body.push_back({spv::Op::OpLoad, {result, loaded, payload}});
+        body.push_back({spv::Op::OpReturnValue, {loaded}});
+    } else {
+        body.push_back({spv::Op::OpReturnValue, {payload}});
+    }
+    body.push_back({spv::Op::OpLabel, {merge}});
+    body.push_back({spv::Op::OpUnreachable, {}});
+    instructions.erase(instructions.begin() + static_cast<std::ptrdiff_t>(begin + 3), instructions.begin() + static_cast<std::ptrdiff_t>(end));
+    instructions.insert(instructions.begin() + static_cast<std::ptrdiff_t>(begin + 3), std::make_move_iterator(body.begin()),
+                        std::make_move_iterator(body.end()));
+    std::erase_if(instructions, [&](const Instruction& instruction) {
+        const bool named = instruction.op == spv::Op::OpName || instruction.op == spv::Op::OpMemberName;
+        return (named || isAnnotation(instruction.op)) && removed.contains(instruction.operands[0]);
+    });
+    return {};
+}
+
 void SpirvModule::mergeCapabilities(const SpirvModule& donor) {
     for (const Instruction& instruction : donor.instructions) {
         if (instruction.op != spv::Op::OpCapability && instruction.op != spv::Op::OpExtension)
@@ -934,8 +1046,10 @@ std::expected<std::uint32_t, Error> SpirvModule::mergeGlobal(Merge& merge, const
         merge.ids[id] = imported;
         return imported;
     }
+    if (source->op == spv::Op::OpVariable)
+        return mergeVariable(merge, id);
     if (!isTypeOrConstant(source->op))
-        return fail(ErrorCode::InvalidShader, std::format("The donor function uses %{}, which is neither a type nor a constant.", id));
+        return fail(ErrorCode::InvalidShader, std::format("The donor function uses %{}, which is neither a type, a constant nor a global variable.", id));
     if (!merge.active.insert(id).second)
         return fail(ErrorCode::InvalidShader, std::format("The donor type %{} is recursive.", id));
     Instruction copy = *source;
@@ -951,24 +1065,11 @@ std::expected<std::uint32_t, Error> SpirvModule::mergeGlobal(Merge& merge, const
             return mapped;
         copy.operands[position] = *mapped;
     }
-    std::vector<Instruction> annotations = merge.donor.decorations(id);
-    for (Instruction& annotation : annotations)
-        for (const std::size_t position : merge.donor.idPositions(annotation))
-            if (position != 0) {
-                const std::expected<std::uint32_t, Error> mapped = mergeId(merge, annotation.operands[position]);
-                if (!mapped)
-                    return mapped;
-                annotation.operands[position] = *mapped;
-            }
+    std::expected<std::vector<Instruction>, Error> annotations = mergeDecorations(merge, id);
+    if (!annotations)
+        return std::unexpected(std::move(annotations.error()));
     merge.active.erase(id);
-    const auto withoutTarget = [](std::vector<Instruction> items) {
-        std::vector<std::pair<spv::Op, std::vector<std::uint32_t>>> keys;
-        for (Instruction& item : items)
-            keys.emplace_back(item.op, std::vector<std::uint32_t>(item.operands.begin() + 1, item.operands.end()));
-        std::ranges::sort(keys);
-        return keys;
-    };
-    const auto wanted = withoutTarget(annotations);
+    const auto wanted = annotationKeys(*annotations);
     for (const Instruction& candidate : instructions) {
         if (candidate.op == spv::Op::OpFunction)
             break;
@@ -977,7 +1078,7 @@ std::expected<std::uint32_t, Error> SpirvModule::mergeGlobal(Merge& merge, const
         bool same = true;
         for (std::size_t position = 0; position < copy.operands.size() && same; ++position)
             same = position == result || candidate.operands[position] == copy.operands[position];
-        if (!same || withoutTarget(decorations(candidate.operands[result])) != wanted)
+        if (!same || annotationKeys(decorations(candidate.operands[result])) != wanted)
             continue;
         merge.ids[id] = candidate.operands[result];
         return candidate.operands[result];
@@ -985,12 +1086,79 @@ std::expected<std::uint32_t, Error> SpirvModule::mergeGlobal(Merge& merge, const
     const std::uint32_t fresh = newId();
     copy.operands[result] = fresh;
     addGlobal(std::move(copy));
-    for (Instruction& annotation : annotations) {
+    for (Instruction& annotation : *annotations) {
         annotation.operands[0] = fresh;
         addAnnotation(std::move(annotation));
     }
     merge.ids[id] = fresh;
     return fresh;
+}
+
+std::expected<std::vector<SpirvModule::Instruction>, Error> SpirvModule::mergeDecorations(Merge& merge, const std::uint32_t id) {
+    std::vector<Instruction> annotations = merge.donor.decorations(id);
+    for (Instruction& annotation : annotations)
+        for (const std::size_t position : merge.donor.idPositions(annotation)) {
+            if (position == 0)
+                continue;
+            const std::expected<std::uint32_t, Error> mapped = mergeId(merge, annotation.operands[position]);
+            if (!mapped)
+                return std::unexpected(std::move(mapped.error()));
+            annotation.operands[position] = *mapped;
+        }
+    return annotations;
+}
+
+//! A private or workgroup variable links to the host variable of the same name and type, any other to the host variable of the same type and decorations.
+std::expected<std::uint32_t, Error> SpirvModule::mergeVariable(Merge& merge, const std::uint32_t id) {
+    Instruction copy = *merge.donor.definition(id);
+    const std::expected<std::uint32_t, Error> type = mergeGlobal(merge, copy.operands[0]);
+    if (!type)
+        return type;
+    copy.operands[0] = *type;
+    if (copy.operands.size() > 3) {
+        const std::expected<std::uint32_t, Error> initializer = mergeId(merge, copy.operands[3]);
+        if (!initializer)
+            return initializer;
+        copy.operands[3] = *initializer;
+    }
+    std::expected<std::vector<Instruction>, Error> annotations = mergeDecorations(merge, id);
+    if (!annotations)
+        return std::unexpected(std::move(annotations.error()));
+    const auto storage = static_cast<spv::StorageClass>(copy.operands[2]);
+    const bool local = storage == spv::StorageClass::Private || storage == spv::StorageClass::Workgroup;
+    const std::string_view variableName = merge.donor.name(id);
+    const auto wanted = annotationKeys(*annotations);
+    std::uint32_t linked = 0;
+    for (const std::uint32_t candidate : variables()) {
+        const Instruction& host = *definition(candidate);
+        if (host.operands[0] != copy.operands[0] || host.operands[2] != copy.operands[2])
+            continue;
+        const bool same =
+            local ? !variableName.empty() && withoutSuffix(name(candidate)) == withoutSuffix(variableName) : annotationKeys(decorations(candidate)) == wanted;
+        if (!same)
+            continue;
+        linked = candidate;
+        break;
+    }
+    if (linked == 0) {
+        linked = newId();
+        copy.operands[1] = linked;
+        addGlobal(std::move(copy));
+        for (Instruction& annotation : *annotations) {
+            annotation.operands[0] = linked;
+            addAnnotation(std::move(annotation));
+        }
+    }
+    if (version >= 0x10400 || storage == spv::StorageClass::Input || storage == spv::StorageClass::Output)
+        for (Instruction& instruction : instructions) {
+            if (instruction.op != spv::Op::OpEntryPoint)
+                continue;
+            const std::size_t interface = 2 + literalStringWords(std::span(instruction.operands).subspan(2));
+            if (!std::ranges::contains(std::span(instruction.operands).subspan(interface), linked))
+                instruction.operands.push_back(linked);
+        }
+    merge.ids[id] = linked;
+    return linked;
 }
 
 std::expected<std::uint32_t, Error> SpirvModule::mergeFunction(Merge& merge, const std::uint32_t id) {

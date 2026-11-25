@@ -9,6 +9,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include "NoorRHI/Commands/CommandList.h"
 #include "NoorRHI/Core/Error.h"
@@ -40,6 +41,7 @@ struct Buffer {
     virtual ~Buffer() = default;
 
     virtual std::expected<void, Error> upload(std::span<const std::byte> data, std::size_t offset) = 0;
+    virtual std::expected<void, Error> clear() = 0;
     virtual std::expected<void, Error> download(std::span<std::byte> destination, std::size_t offset) = 0;
 
     std::uint64_t address = 0;
@@ -117,9 +119,7 @@ struct AccelerationStructure {
     std::uint64_t address = 0;
 };
 
-struct RayTracingLibrary {
-    virtual ~RayTracingLibrary() = default;
-
+struct RayTracingLibrary : Compilation {
     RayTracingInterface interface;
 };
 
@@ -130,6 +130,8 @@ struct RayTracingPipeline {
 
     virtual void traceRays(CommandList& list, const Shader& raygen, DispatchSize size, std::span<const std::byte> arguments) const = 0;
     virtual std::expected<std::shared_ptr<const RayTracingPipeline>, Error> relink(std::span<const std::uint32_t> hitGroups) const = 0;
+    virtual bool isReady() const { return true; }
+    virtual std::expected<void, Error> wait() const { return {}; }
 };
 
 using AccelerationStructureResult = std::expected<std::shared_ptr<AccelerationStructure>, Error>;
@@ -141,16 +143,27 @@ std::expected<InstanceRecord, Error> makeInstanceRecord(const Instance& instance
 AccelerationStructureResult buildHardwareBlas(NoorRHI::Device& device, std::span<const TriangleGeometry> geometry, BuildMode mode);
 AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records);
 AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, Ptr<InstanceRecord> records, std::uint32_t count);
-RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface);
+RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface, bool background);
 RayTracingPipelineResult openHardwarePipeline(NoorRHI::Device& device, std::span<const std::shared_ptr<RayTracingLibrary>> libraries,
                                               std::span<const std::uint32_t> hitGroups);
+
+//! A donor module with the function donorName, which a link copies into another module as the function name.
+struct LinkedFunction {
+    std::string_view name;
+    std::span<const std::byte> donor;
+    std::string_view donorName;
+};
+
+//! Copies the functions into the module code, and makes the function stub(index, payload) return callee index of the payload.
+std::expected<std::vector<std::byte>, Error> linkFunctions(std::span<const std::byte> code, std::span<const LinkedFunction> functions, std::string_view stub,
+                                                           std::span<const std::string_view> callees);
 
 AccelerationStructureResult buildSoftwareBlas(NoorRHI::Device& device, std::span<const TriangleGeometry> geometry, BuildMode mode);
 AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records);
 AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, Ptr<InstanceRecord> records, std::uint32_t count);
 RayTracingLibraryResult openSoftwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface);
 RayTracingPipelineResult openSoftwarePipeline(NoorRHI::Device& device, std::span<const std::shared_ptr<RayTracingLibrary>> libraries,
-                                              std::span<const std::uint32_t> hitGroups);
+                                              std::span<const std::uint32_t> hitGroups, bool background);
 
 struct IndirectDraw {
     std::uint64_t indices = 0;

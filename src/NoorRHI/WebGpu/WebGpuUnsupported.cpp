@@ -30,7 +30,7 @@ AccelerationStructureResult buildHardwareTlas(NoorRHI::Device&, Ptr<InstanceReco
     return failHardwareRayTracing();
 }
 
-RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device&, const RayTracingPipelineDesc&, const RayTracingInterface&) {
+RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device&, const RayTracingPipelineDesc&, const RayTracingInterface&, bool) {
     return failHardwareRayTracing();
 }
 
@@ -44,6 +44,10 @@ namespace Interop {
 
 std::expected<DeviceHandles, Error> getDeviceHandles(const Device&) {
     return failInterop();
+}
+
+std::expected<void, Error> savePipelineCache(Device&) {
+    return {};
 }
 
 std::expected<std::uintptr_t, Error> getCommandBuffer(const CommandList&) {
@@ -62,9 +66,15 @@ std::expected<ExternalImageMemory, Error> exportImageMemory(const Image&) {
     return failInterop();
 }
 
-std::expected<ExternalSemaphore, Error> signalExternal(Device&) {
+std::expected<ExternalHandle, Error> SharedSemaphore::open(Device&) {
     return failInterop();
 }
+
+std::expected<void, Error> SharedSemaphore::signal() {
+    return failInterop();
+}
+
+void SharedSemaphore::close() {}
 
 std::uint32_t getNativeFormat(const ImageFormat format) {
     return static_cast<std::uint32_t>(Backend::getWebGpuFormat(format));

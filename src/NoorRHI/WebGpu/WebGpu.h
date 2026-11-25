@@ -244,6 +244,7 @@ private:
 struct WebGpuBuffer final : Buffer {
     ~WebGpuBuffer() override;
 
+    std::expected<void, Error> clear() override;
     std::expected<void, Error> upload(std::span<const std::byte> data, std::size_t offset) override;
     std::expected<void, Error> download(std::span<std::byte> destination, std::size_t offset) override;
 

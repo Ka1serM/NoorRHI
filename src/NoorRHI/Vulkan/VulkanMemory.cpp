@@ -23,6 +23,16 @@ vk::DeviceSize alignUp(const vk::DeviceSize value, const vk::DeviceSize alignmen
     return (value + alignment - 1) / alignment * alignment;
 }
 
+//! A heap starts with small blocks and each new block is an eighth of the reserved size, so a small scene does not reserve a full block.
+vk::DeviceSize getNextBlockBytes(const MemoryHeap& heap, const vk::DeviceSize size) {
+    vk::DeviceSize reserved = 0;
+    for (const MemoryBlock& block : heap.blocks)
+        if (block.memory)
+            reserved += block.ranges.getSize();
+    const vk::DeviceSize blockBytes = std::clamp(reserved / 8, getBlockBytes(heap.kind) / 16, getBlockBytes(heap.kind));
+    return size > blockBytes / 2 ? alignUp(size, 1ull << 16) : blockBytes;
+}
+
 constexpr vk::DeviceSize minimumBarBytes = 4ull << 30;
 
 struct MemoryPreference {
@@ -143,7 +153,7 @@ std::expected<Allocation, Error> VulkanDevice::allocate(std::uint32_t heapIndex,
     if (offset)
         --blockIndex;
     if (!offset) {
-        const vk::DeviceSize blockBytes = std::max(getBlockBytes(heaps[heapIndex].kind), alignUp(size, 1ull << 20));
+        const vk::DeviceSize blockBytes = getNextBlockBytes(heaps[heapIndex], size);
         std::expected<std::uint32_t, Error> added = addBlock(heapIndex, blockBytes);
         if (!added)
             return std::unexpected(std::move(added.error()));
