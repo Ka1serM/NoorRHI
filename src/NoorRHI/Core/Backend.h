@@ -93,6 +93,7 @@ struct RenderInfo {
     std::uint32_t samples = 1;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    bool resolved = false;
 };
 
 std::expected<void, Error> checkImageDesc(const ImageDesc& desc);
@@ -180,7 +181,7 @@ struct CommandList {
     virtual void beginConcurrent() = 0;
     virtual void endConcurrent() = 0;
     virtual void beginRender(const RenderTarget& target) = 0;
-    virtual void endRender() = 0;
+    virtual void endRender(const RenderEnd& end) = 0;
     virtual void setScissor(const Rect& rect) = 0;
     virtual void setStencilReference(std::uint32_t reference) = 0;
     virtual void draw(const GraphicsPipeline& pipeline, std::uint32_t vertexCount, std::uint32_t instanceCount, std::span<const std::byte> arguments) = 0;

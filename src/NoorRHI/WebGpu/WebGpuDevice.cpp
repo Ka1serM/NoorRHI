@@ -1,12 +1,16 @@
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <utility>
 #include <random>
 #include <string>
 
-#if !defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__)
+#include <emscripten/em_js.h>
+#else
 #include <dawn/native/DawnNative.h>
 #include <dawn/platform/DawnPlatform.h>
 #endif
@@ -82,7 +86,7 @@ private:
 };
 
 struct WebGpuPlatform final : dawn::platform::Platform {
-    explicit WebGpuPlatform(std::filesystem::path directory) : cache(std::move(directory)) {}
+    explicit WebGpuPlatform(const std::filesystem::path& directory) : cache(directory) {}
     dawn::platform::CachingInterface* GetCachingInterface() override { return &cache; }
 
     WebGpuBlobCache cache;
@@ -97,17 +101,16 @@ constexpr wgpu::BufferUsage heapUsage =
 constexpr std::array<const char*, 2> heapLabels{"NoorRHI heap", "NoorRHI atomics"};
 constexpr wgpu::BufferUsage argumentUsage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
 constexpr std::uint64_t argumentBufferBytes = 64 * 1024;
-constexpr std::array optionalFeatures{wgpu::FeatureName::TimestampQuery,
-                                      wgpu::FeatureName::Float32Filterable,
+//! Timestamps only measure, so a device takes them whenever the adapter has them.
+constexpr std::array optionalFeatures{wgpu::FeatureName::Float32Filterable,
                                       wgpu::FeatureName::TextureCompressionBC,
                                       wgpu::FeatureName::TextureComponentSwizzle,
                                       wgpu::FeatureName::TextureFormatsTier1,
                                       wgpu::FeatureName::TextureFormatsTier2,
-                                      wgpu::FeatureName::IndirectFirstInstance,
                                       wgpu::FeatureName::Depth32FloatStencil8,
                                       wgpu::FeatureName::Subgroups,
-                                      wgpu::FeatureName::ShaderF16,
-                                      wgpu::FeatureName::MultiDrawIndirect};
+                                      wgpu::FeatureName::ShaderF16};
+constexpr std::array indirectFeatures{wgpu::FeatureName::IndirectFirstInstance, wgpu::FeatureName::MultiDrawIndirect};
 constexpr std::array poolSampleTypes{wgpu::TextureSampleType::Float, wgpu::TextureSampleType::UnfilterableFloat, wgpu::TextureSampleType::Uint};
 constexpr std::array emptySampledFormats{wgpu::TextureFormat::RGBA8Unorm, wgpu::TextureFormat::R32Float, wgpu::TextureFormat::R32Uint};
 constexpr std::array storageFormats{wgpu::TextureFormat::RGBA8Unorm, wgpu::TextureFormat::RGBA16Float, wgpu::TextureFormat::R32Float,
@@ -266,6 +269,8 @@ wgpu::TextureFormat getWebGpuFormat(const ImageFormat format) {
         return wgpu::TextureFormat::Depth32Float;
     case ImageFormat::D32FloatS8Uint:
         return wgpu::TextureFormat::Depth32FloatStencil8;
+    case ImageFormat::S8Uint:
+        return wgpu::TextureFormat::Stencil8;
     case ImageFormat::R8Unorm:
         return wgpu::TextureFormat::R8Unorm;
     case ImageFormat::L8Unorm:
@@ -359,6 +364,61 @@ std::uint64_t alignUp(const std::uint64_t value, const std::uint64_t alignment) 
     return (value + alignment - 1) / alignment * alignment;
 }
 
+namespace {
+
+//! The descriptor points into the features and the limits, so the three live together.
+struct WebGpuDeviceRequest {
+    std::vector<wgpu::FeatureName> features;
+    wgpu::Limits limits;
+    wgpu::DeviceDescriptor descriptor;
+
+    //! Without needs the device has the WebGPU defaults, which every browser gives, so a page holds no more than it uses.
+    WebGpuDeviceRequest(const wgpu::Adapter& adapter, const DeviceNeeds& needs) {
+        const auto take = [&](const wgpu::FeatureName feature) {
+            if (adapter.HasFeature(feature))
+                features.push_back(feature);
+        };
+        take(wgpu::FeatureName::TimestampQuery);
+        if (needs.optionalFeatures)
+            std::ranges::for_each(optionalFeatures, take);
+        if (needs.indirectDraws)
+            std::ranges::for_each(indirectFeatures, take);
+        descriptor.requiredFeatureCount = features.size();
+        descriptor.requiredFeatures = features.data();
+        if (!needs.adapterLimits)
+            return;
+        adapter.GetLimits(&limits);
+        descriptor.requiredLimits = &limits;
+    }
+};
+
+void recordUncapturedError(WebGpuDevice& owner, const wgpu::ErrorType type, const wgpu::StringView text) {
+    owner.recordError(type == wgpu::ErrorType::OutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::InvalidState, "WebGPU: " + toString(text));
+}
+
+void recordDeviceLoss(WebGpuDevice& owner, const wgpu::DeviceLostReason reason, const wgpu::StringView text) {
+    if (reason == wgpu::DeviceLostReason::Destroyed || reason == wgpu::DeviceLostReason::CallbackCancelled)
+        return;
+    owner.recordError(ErrorCode::DeviceLost, "the WebGPU device was lost: " + toString(text));
+}
+
+#if defined(__EMSCRIPTEN__)
+struct WebGpuGrant {
+    DeviceNeeds needs;
+    wgpu::Instance instance;
+    wgpu::Adapter adapter;
+    wgpu::Device device;
+    std::weak_ptr<WebGpuDevice> owner;
+};
+
+WebGpuGrant& getGrant() {
+    static WebGpuGrant grant;
+    return grant;
+}
+#endif
+
+}
+
 WebGpuDevice::~WebGpuDevice() {
     if (!device)
         return;
@@ -369,7 +429,7 @@ std::expected<void, Error> WebGpuDevice::open(const DeviceConfig& config) {
     presentation = config.presentation != nullptr;
     if (std::expected<void, Error> created = createAdapter(config.pipelineDirectory); !created)
         return created;
-    if (std::expected<void, Error> created = createDevice(config.enableValidation); !created)
+    if (std::expected<void, Error> created = createDevice(config); !created)
         return created;
     if (std::expected<void, Error> created = createLayouts(); !created)
         return created;
@@ -377,9 +437,15 @@ std::expected<void, Error> WebGpuDevice::open(const DeviceConfig& config) {
 }
 
 std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const std::filesystem::path& pipelineDirectory) {
+#if defined(__EMSCRIPTEN__)
+    const WebGpuGrant& grant = getGrant();
+    if (!grant.device)
+        return fail(ErrorCode::InvalidState, "a web page opens a device only after requestWebGpu reports the GPU ready");
+    instance = grant.instance;
+    adapter = grant.adapter;
+#else
     const wgpu::InstanceFeatureName timedWait = wgpu::InstanceFeatureName::TimedWaitAny;
     wgpu::InstanceDescriptor instanceDescriptor{.requiredFeatureCount = 1, .requiredFeatures = &timedWait};
-#if !defined(__EMSCRIPTEN__)
     dawn::native::DawnInstanceDescriptor dawnDescriptor;
     if (!pipelineDirectory.empty()) {
         const std::filesystem::path directory = pipelineDirectory / "webgpu";
@@ -391,8 +457,6 @@ std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const st
         dawnDescriptor.platform = platform.get();
         instanceDescriptor.nextInChain = &dawnDescriptor;
     }
-#endif
-#if !defined(__EMSCRIPTEN__)
     //! Dawn shows experimental features such as multi-draw-indirect only with this toggle; Chrome shows them only with --enable-unsafe-webgpu.
     const char* const unsafeApis = "allow_unsafe_apis";
     wgpu::DawnTogglesDescriptor instanceToggles;
@@ -400,7 +464,6 @@ std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const st
     instanceToggles.enabledToggles = &unsafeApis;
     instanceToggles.nextInChain = instanceDescriptor.nextInChain;
     instanceDescriptor.nextInChain = &instanceToggles;
-#endif
     instance = wgpu::CreateInstance(&instanceDescriptor);
     if (!instance)
         return fail(ErrorCode::Unsupported, "WebGPU is not available");
@@ -417,6 +480,7 @@ std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const st
         return waited;
     if (!adapter)
         return fail(ErrorCode::Unsupported, "no WebGPU adapter is available: " + message);
+#endif
     wgpu::AdapterInfo adapterInfo;
     adapter.GetInfo(&adapterInfo);
     info.api = GraphicsApi::WebGpu;
@@ -427,19 +491,15 @@ std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const st
     return {};
 }
 
-std::expected<void, Error> WebGpuDevice::createDevice([[maybe_unused]] const bool validation) {
-    std::vector<wgpu::FeatureName> requested;
-    for (const wgpu::FeatureName feature : optionalFeatures)
-        if (adapter.HasFeature(feature))
-            requested.push_back(feature);
-    wgpu::Limits required;
-    adapter.GetLimits(&required);
-
-    wgpu::DeviceDescriptor descriptor;
-    descriptor.requiredFeatureCount = requested.size();
-    descriptor.requiredFeatures = requested.data();
-    descriptor.requiredLimits = &required;
-#if !defined(__EMSCRIPTEN__)
+std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config) {
+#if defined(__EMSCRIPTEN__)
+    WebGpuGrant& grant = getGrant();
+    if (grant.needs != config.needs)
+        return fail(ErrorCode::InvalidArgument, "the device opens with other needs than the page gave requestWebGpu");
+    device = grant.device;
+    grant.owner = weak_from_this();
+#else
+    WebGpuDeviceRequest request(adapter, config.needs);
     //! Like Vulkan without layers, native Dawn without validation trusts the commands, and skips the GPU checks of indirect draws and spirv-val of each shader.
     const char* const skipValidation = "skip_validation";
     const char* const spirvValidation = "enable_spirv_validation";
@@ -448,23 +508,17 @@ std::expected<void, Error> WebGpuDevice::createDevice([[maybe_unused]] const boo
     toggles.enabledToggles = &skipValidation;
     toggles.disabledToggleCount = 1;
     toggles.disabledToggles = &spirvValidation;
-    if (!validation)
-        descriptor.nextInChain = &toggles;
-#endif
-    descriptor.SetUncapturedErrorCallback(
-        [](const wgpu::Device&, const wgpu::ErrorType type, const wgpu::StringView text, WebGpuDevice* owner) {
-            owner->recordError(type == wgpu::ErrorType::OutOfMemory ? ErrorCode::OutOfMemory : ErrorCode::InvalidState, "WebGPU: " + toString(text));
-        },
+    if (!config.enableValidation)
+        request.descriptor.nextInChain = &toggles;
+    request.descriptor.SetUncapturedErrorCallback(
+        [](const wgpu::Device&, const wgpu::ErrorType type, const wgpu::StringView text, WebGpuDevice* owner) { recordUncapturedError(*owner, type, text); },
         this);
-    descriptor.SetDeviceLostCallback(wgpu::CallbackMode::AllowSpontaneous,
-                                     [this](const wgpu::Device&, const wgpu::DeviceLostReason reason, const wgpu::StringView text) {
-                                         if (reason == wgpu::DeviceLostReason::Destroyed || reason == wgpu::DeviceLostReason::CallbackCancelled)
-                                             return;
-                                         recordError(ErrorCode::DeviceLost, "the WebGPU device was lost: " + toString(text));
-                                     });
+    request.descriptor.SetDeviceLostCallback(
+        wgpu::CallbackMode::AllowSpontaneous,
+        [this](const wgpu::Device&, const wgpu::DeviceLostReason reason, const wgpu::StringView text) { recordDeviceLoss(*this, reason, text); });
     std::string message;
     const wgpu::Future future =
-        adapter.RequestDevice(&descriptor, wgpu::CallbackMode::WaitAnyOnly,
+        adapter.RequestDevice(&request.descriptor, wgpu::CallbackMode::WaitAnyOnly,
                               [this, &message](const wgpu::RequestDeviceStatus status, wgpu::Device result, const wgpu::StringView text) {
                                   if (status == wgpu::RequestDeviceStatus::Success)
                                       device = std::move(result);
@@ -474,6 +528,7 @@ std::expected<void, Error> WebGpuDevice::createDevice([[maybe_unused]] const boo
         return waited;
     if (!device)
         return fail(ErrorCode::Unsupported, "the WebGPU device could not be created: " + message);
+#endif
     queue = device.GetQueue();
     device.GetLimits(&limits);
     timestamps = device.HasFeature(wgpu::FeatureName::TimestampQuery);
@@ -491,7 +546,8 @@ std::expected<void, Error> WebGpuDevice::createDevice([[maybe_unused]] const boo
     if (limits.maxSampledTexturesPerShaderStage <= otherPools)
         return fail(ErrorCode::Unsupported, "the WebGPU device needs more than " + std::to_string(otherPools) + " sampled textures per shader stage");
     floatPools.count = std::min(floatPools.count, limits.maxSampledTexturesPerShaderStage - otherPools);
-    if (!device.HasFeature(wgpu::FeatureName::IndirectFirstInstance))
+    indirectDraws = config.needs.indirectDraws;
+    if (indirectDraws && !device.HasFeature(wgpu::FeatureName::IndirectFirstInstance))
         return fail(ErrorCode::Unsupported, "the WebGPU device has no indirect-first-instance");
     heapLimit =
         std::min({limits.maxStorageBufferBindingSize, limits.maxBufferSize, std::uint64_t{std::numeric_limits<std::uint32_t>::max()}}) & ~std::uint64_t{3};
@@ -595,30 +651,43 @@ std::expected<void, Error> WebGpuDevice::createEmptyResources() {
 }
 
 void WebGpuDevice::reserve(wgpu::Buffer& buffer, const std::uint64_t size, const wgpu::BufferUsage usage) {
-    if (size == 0 || (buffer && buffer.GetSize() >= size))
+    //! The buffer is at most four times the size it needs, so one large upload does not hold its memory for the rest of the session.
+    const std::uint64_t wanted = std::bit_ceil(std::max<std::uint64_t>(alignUp(size, 256), 64ull << 10));
+    if (!buffer && size == 0)
         return;
-    const wgpu::BufferDescriptor descriptor{.usage = usage, .size = std::max<std::uint64_t>(alignUp(size, 256), buffer ? buffer.GetSize() * 2 : 0)};
+    if (buffer && buffer.GetSize() >= size && buffer.GetSize() <= wanted * 4)
+        return;
+    if (buffer)
+        buffer.Destroy();
+    const wgpu::BufferDescriptor descriptor{.usage = usage, .size = wanted};
     buffer = device.CreateBuffer(&descriptor);
 }
 
 std::expected<void, Error> WebGpuDevice::growHeap(const BufferMemory memory, const std::uint64_t required) {
-    GpuHeap& heap = heaps[static_cast<std::size_t>(memory)];
-    std::uint64_t target = heap.ranges.getSize();
-    while (target < required && target < heapLimit)
-        target = std::min(target * 2, heapLimit);
-    if (target < required)
+    if (required > heapLimit)
         return fail(ErrorCode::OutOfMemory, "the WebGPU heap is full; one storage binding of this device holds " + std::to_string(heapLimit) + " bytes");
+    //! The copy keeps the old and the new heap alive together, so the heap grows by a quarter more than it needs, not to double its size.
+    return resizeHeap(memory, std::min(alignUp(required + required / 4, 256), heapLimit));
+}
+
+std::expected<void, Error> WebGpuDevice::resizeHeap(const BufferMemory memory, const std::uint64_t target) {
+    GpuHeap& heap = heaps[static_cast<std::size_t>(memory)];
     pushErrorScope();
     const wgpu::BufferDescriptor descriptor{.label = heapLabels[static_cast<std::size_t>(memory)], .usage = heapUsage, .size = target};
     wgpu::Buffer grown = device.CreateBuffer(&descriptor);
     const wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
-    encoder.CopyBufferToBuffer(heap.buffer, 0, grown, 0, heap.ranges.getSize());
+    encoder.CopyBufferToBuffer(heap.buffer, 0, grown, 0, std::min(heap.ranges.getSize(), target));
     const wgpu::CommandBuffer commands = encoder.Finish();
     queue.Submit(1, &commands);
     if (std::expected<void, Error> grew = popErrorScope("the WebGPU heap"); !grew)
         return grew;
+    //! The browser frees a released buffer only at garbage collection. Lists bind the heap when they are submitted, so the old one serves only submitted work.
+    heap.buffer.Destroy();
     heap.buffer = std::move(grown);
-    heap.ranges.grow(target);
+    if (target > heap.ranges.getSize())
+        heap.ranges.grow(target);
+    else
+        heap.ranges.shrink(target);
     ++version;
     return {};
 }
@@ -637,7 +706,32 @@ std::expected<std::uint64_t, Error> WebGpuDevice::allocate(const BufferMemory me
 }
 
 void WebGpuDevice::release(const std::uint64_t address, const std::uint64_t size) {
-    retire([this, address, size] { heaps[address >> 32].ranges.release(address & addressOffsetMask, size); });
+    retire([this, address, size] {
+        heaps[address >> 32].ranges.release(address & addressOffsetMask, size);
+        trimPending = true;
+    });
+}
+
+std::expected<void, Error> WebGpuDevice::trim() {
+    if (!std::exchange(trimPending, false))
+        return {};
+    for (std::size_t memory = 0; memory < heaps.size(); ++memory) {
+        const std::uint64_t used = heaps[memory].ranges.getUsedEnd();
+        if (used * 2 > heaps[memory].ranges.getSize())
+            continue;
+        const std::uint64_t target = std::max(alignUp(used + used / 4, 256), std::min(initialHeapBytes[memory], heapLimit));
+        if (target < heaps[memory].ranges.getSize())
+            if (std::expected<void, Error> shrunk = resizeHeap(static_cast<BufferMemory>(memory), target); !shrunk)
+                return shrunk;
+    }
+    for (SampledPool& pool : sampledPools)
+        if (pool.texture)
+            if (std::expected<void, Error> trimmed = trimSampledPool(pool); !trimmed)
+                return trimmed;
+    for (StoragePool& pool : storagePools)
+        if (std::expected<void, Error> trimmed = trimStoragePool(pool); !trimmed)
+            return trimmed;
+    return {};
 }
 
 void WebGpuDevice::retire(std::function<void()> release) {
@@ -731,10 +825,10 @@ std::expected<wgpu::RenderPipeline, Error> WebGpuDevice::getMipPipeline(const wg
     return pipeline;
 }
 
-void WebGpuDevice::recordError(const ErrorCode code, std::string message) {
+void WebGpuDevice::recordError(const ErrorCode code, const std::string& message) {
     std::lock_guard lock(errorMutex);
     if (!deviceError)
-        deviceError = Error{code, std::move(message)};
+        deviceError = Error{code, message};
 }
 
 std::expected<void, Error> WebGpuDevice::takeError() {
@@ -800,6 +894,27 @@ std::expected<Token, Error> WebGpuDevice::submitCommands(const wgpu::CommandBuff
         });
     pending.emplace_back(value, future);
     return Token{value, Queue::Graphics};
+}
+
+void WebGpuDevice::lendSurface(WebGpuImage& image) {
+    if (!image.surface || image.texture)
+        return;
+    wgpu::SurfaceTexture current;
+    image.surface.GetCurrentTexture(&current);
+    const bool success = current.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal ||
+                         current.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal;
+    image.surfaceShown = success && current.texture.GetWidth() == image.width && current.texture.GetHeight() == image.height;
+    image.surfaceSuboptimal = current.status == wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal;
+    if (image.surfaceShown) {
+        image.texture = current.texture;
+        return;
+    }
+    //! The surface gives no texture of the frame's size, so the frame draws into a texture of its own and present drops it.
+    const wgpu::TextureDescriptor descriptor{.usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst,
+                                             .size = {image.width, image.height, 1},
+                                             .format = image.nativeFormat};
+    image.texture = device.CreateTexture(&descriptor);
+    image.ownsTexture = true;
 }
 
 void WebGpuDevice::reap() {
@@ -870,6 +985,11 @@ std::expected<Token, Error> WebGpuDevice::submit(CommandList& list, const std::s
     }
     instance.ProcessEvents();
     reap();
+    {
+        std::lock_guard lock(mutex);
+        if (std::expected<void, Error> trimmed = trim(); !trimmed)
+            return std::unexpected(std::move(trimmed.error()));
+    }
     if (std::expected<void, Error> checked = takeError(); !checked)
         return std::unexpected(std::move(checked.error()));
     return Token{token->value, list.queue};
@@ -905,8 +1025,11 @@ std::expected<void, Error> WebGpuDevice::download(const std::uint64_t size, cons
 }
 
 std::expected<void, Error> WebGpuDevice::wait(const Token token) {
-    if (!token || completed.load() >= token.value)
+    if (!token || isFinished(token))
         return takeError();
+#if defined(__EMSCRIPTEN__)
+    return fail(ErrorCode::Unsupported, "a web page cannot wait for the GPU; it asks isFinished in a later frame");
+#else
     wgpu::Future future;
     {
         std::lock_guard lock(mutex);
@@ -922,6 +1045,7 @@ std::expected<void, Error> WebGpuDevice::wait(const Token token) {
         reap();
     }
     return takeError();
+#endif
 }
 
 bool WebGpuDevice::isFinished(const Token token) {
@@ -932,12 +1056,18 @@ bool WebGpuDevice::isFinished(const Token token) {
 }
 
 std::expected<void, Error> WebGpuDevice::waitIdle() {
+#if defined(__EMSCRIPTEN__)
+    //! WebGPU keeps each object alive until the GPU work that uses it is done, so a page has nothing to wait for before it lets go.
+    instance.ProcessEvents();
+    return takeError();
+#else
     std::uint64_t last = 0;
     {
         std::lock_guard lock(mutex);
         last = submitted;
     }
     return wait({last, Queue::Graphics});
+#endif
 }
 
 std::expected<std::shared_ptr<Readback>, Error> openReadback(NoorRHI::Device& device, const std::size_t bytes) {
@@ -981,6 +1111,46 @@ std::expected<std::span<const std::byte>, Error> WebGpuReadback::read() {
 }
 
 namespace NoorRHI {
+
+#if defined(__EMSCRIPTEN__)
+//! A browser without WebGPU still creates the instance and fails only inside requestAdapter.
+EM_JS(bool, hasNavigatorGpu, (), { return !!navigator.gpu; });
+
+void requestWebGpu(const DeviceNeeds& needs, std::function<void(std::expected<void, Error>)> ready) {
+    Backend::WebGpuGrant& grant = Backend::getGrant();
+    grant.needs = needs;
+    grant.instance = wgpu::CreateInstance();
+    if (!grant.instance || !hasNavigatorGpu())
+        return ready(fail(ErrorCode::Unsupported, "this browser has no WebGPU"));
+    //! Only an app that asks for the limits of the adapter wakes the fast GPU of a laptop with two.
+    const wgpu::RequestAdapterOptions options{.powerPreference = needs.adapterLimits ? wgpu::PowerPreference::HighPerformance : wgpu::PowerPreference::Undefined};
+    grant.instance.RequestAdapter(
+        &options, wgpu::CallbackMode::AllowSpontaneous,
+        [ready = std::move(ready)](const wgpu::RequestAdapterStatus status, wgpu::Adapter adapter, const wgpu::StringView text) {
+            if (status != wgpu::RequestAdapterStatus::Success)
+                return ready(fail(ErrorCode::Unsupported, "no WebGPU adapter is available: " + Backend::toString(text)));
+            Backend::getGrant().adapter = std::move(adapter);
+            Backend::WebGpuDeviceRequest request(Backend::getGrant().adapter, Backend::getGrant().needs);
+            request.descriptor.SetUncapturedErrorCallback([](const wgpu::Device&, const wgpu::ErrorType type, const wgpu::StringView message) {
+                if (const std::shared_ptr<Backend::WebGpuDevice> owner = Backend::getGrant().owner.lock())
+                    Backend::recordUncapturedError(*owner, type, message);
+            });
+            request.descriptor.SetDeviceLostCallback(
+                wgpu::CallbackMode::AllowSpontaneous, [](const wgpu::Device&, const wgpu::DeviceLostReason reason, const wgpu::StringView message) {
+                    if (const std::shared_ptr<Backend::WebGpuDevice> owner = Backend::getGrant().owner.lock())
+                        Backend::recordDeviceLoss(*owner, reason, message);
+                });
+            Backend::getGrant().adapter.RequestDevice(
+                &request.descriptor, wgpu::CallbackMode::AllowSpontaneous,
+                [ready](const wgpu::RequestDeviceStatus result, wgpu::Device device, const wgpu::StringView message) {
+                    if (result != wgpu::RequestDeviceStatus::Success)
+                        return ready(fail(ErrorCode::Unsupported, "the WebGPU device could not be created: " + Backend::toString(message)));
+                    Backend::getGrant().device = std::move(device);
+                    ready({});
+                });
+        });
+}
+#endif
 
 std::expected<void, Error> Device::open(const DeviceConfig& config) {
     auto opened = std::make_shared<Backend::WebGpuDevice>();

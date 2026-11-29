@@ -25,13 +25,13 @@ std::expected<void, Error> checkGraphicsPipelineDesc(const GraphicsPipelineDesc&
     if (desc.colorFormat == ImageFormat::Undefined || color.depth || color.blockExtent > 1)
         return fail(ErrorCode::InvalidArgument, "the color format of a graphics pipeline must be a renderable color format");
     if (hasDepth && !depth.depth)
-        return fail(ErrorCode::InvalidArgument, "the depth format must be D32Float, D32FloatS8Uint or Undefined");
+        return fail(ErrorCode::InvalidArgument, "the depth format must be D32Float, D32FloatS8Uint, S8Uint or Undefined");
     if (desc.samples != 1 && desc.samples != 4)
         return fail(ErrorCode::InvalidArgument, "a graphics pipeline has 1 or 4 samples");
-    if ((desc.state.depthTest || desc.state.depthWrite) && (!hasDepth || !desc.state.depthTest))
-        return fail(ErrorCode::InvalidArgument, "depth writes need a depth test and a depth test needs a depth format");
+    if ((desc.state.depthTest || desc.state.depthWrite) && (!hasDepthAspect(desc.depthFormat) || !desc.state.depthTest))
+        return fail(ErrorCode::InvalidArgument, "depth writes need a depth test and a depth test needs a format with depth");
     if (desc.state.stencil.isEnabled() && !depth.stencil)
-        return fail(ErrorCode::InvalidArgument, "stencil operations need the D32FloatS8Uint depth format");
+        return fail(ErrorCode::InvalidArgument, "stencil operations need the D32FloatS8Uint or S8Uint format");
     if (color.integer && desc.state.blend != BlendMode::Opaque)
         return fail(ErrorCode::InvalidArgument, "integer color formats cannot blend");
     return {};

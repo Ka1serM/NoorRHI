@@ -48,6 +48,9 @@ inline constexpr const char* externalSemaphoreExtension = VK_KHR_EXTERNAL_SEMAPH
 #endif
 
 vk::Format getVulkanFormat(ImageFormat format);
+constexpr bool hasDepthComponent(const vk::Format format) {
+    return format != vk::Format::eS8Uint;
+}
 std::unexpected<Error> failVulkan(vk::Result result, std::string_view operation);
 std::expected<void, Error> checkVulkan(vk::Result result, std::string_view operation);
 
@@ -203,12 +206,15 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     vk::PipelineCache getPipelineCache(bool use) const { return use && pipelineCache ? pipelineCache->getHandle() : vk::PipelineCache{}; }
     QueueState& getQueue(const Queue queue) { return queues[static_cast<std::size_t>(queue)]; }
     void compile(std::function<void()> job);
+    vk::Format getFormat(const ImageFormat format) const { return format == ImageFormat::S8Uint ? stencilFormat : getVulkanFormat(format); }
     vk::SharingMode getSharing() const { return sharedFamilies.size() > 1 ? vk::SharingMode::eConcurrent : vk::SharingMode::eExclusive; }
 
     vk::detail::DynamicLoader loader;
     vk::UniqueInstance instance;
     vk::UniqueDebugUtilsMessengerEXT messenger;
     vk::PhysicalDevice physicalDevice;
+    //! The smallest stencil format that the device renders to: S8 where it can, else one with depth that S8Uint images take.
+    vk::Format stencilFormat = vk::Format::eUndefined;
     vk::UniqueDevice device;
     std::array<QueueState, queueCount> queues;
     std::vector<std::uint32_t> sharedFamilies;
@@ -363,7 +369,7 @@ struct VulkanCommandList final : CommandList {
     void beginConcurrent() override;
     void endConcurrent() override;
     void beginRender(const RenderTarget& target) override;
-    void endRender() override;
+    void endRender(const RenderEnd& end) override;
     void setScissor(const Rect& rect) override;
     void setStencilReference(std::uint32_t reference) override;
     void draw(const GraphicsPipeline& pipeline, std::uint32_t vertexCount, std::uint32_t instanceCount, std::span<const std::byte> arguments) override;
@@ -403,6 +409,9 @@ struct VulkanCommandList final : CommandList {
     vk::PipelineStageFlags2 concurrentWaiting;
     std::vector<CopyRange> copyReads;
     std::vector<CopyRange> copyWrites;
+    //! Vulkan takes the resolve image and the store operations at the start of a pass, so a resolve that endRender gives runs in a short pass of its own, which drops the color when the pass does not keep it.
+    vk::ImageView renderColor;
+    vk::Rect2D renderArea;
 };
 
 struct VulkanAccelerationStructure final : AccelerationStructure {

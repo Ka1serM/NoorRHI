@@ -47,7 +47,7 @@ std::expected<void, Error> checkSupport(const Backend::WebGpuDevice& device, con
         return fail(ErrorCode::Unsupported, "WebGPU has no single-channel sRGB format for L8Srgb");
     if (format == ImageFormat::L8Unorm && hasUsage(desc.usage, ImageUsage::Sampled) && !device.componentSwizzle)
         return fail(ErrorCode::Unsupported, "a sampled L8Unorm image needs the WebGPU texture-component-swizzle feature");
-    if (getFormatInfo(format).stencil && !device.depthStencil)
+    if (format == ImageFormat::D32FloatS8Uint && !device.depthStencil)
         return fail(ErrorCode::Unsupported, "D32FloatS8Uint images need the WebGPU depth32float-stencil8 feature");
     if (isCompressed(format) && !device.compressionBc)
         return fail(ErrorCode::Unsupported, "the WebGPU device has no texture-compression-bc");
@@ -74,7 +74,9 @@ WebGpuImage::~WebGpuImage() {
         return;
     std::lock_guard lock(device->mutex);
     device->shadowedImages.erase(this);
-    device->retire([owner = device.get(), sampled = this->sampled, binding = storageBinding, layer = storageLayer] {
+    device->retire([owner = device.get(), texture = ownsTexture ? texture : wgpu::Texture(), sampled = this->sampled, binding = storageBinding, layer = storageLayer] {
+        if (texture)
+            texture.Destroy();
         if (sampled.binding != 0)
             owner->releaseSampled(sampled);
         if (binding != 0)
@@ -130,11 +132,12 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
         std::lock_guard lock(owner.mutex);
         owner.pushErrorScope();
         result->texture = owner.device.CreateTexture(&descriptor);
+        result->ownsTexture = true;
         if (std::expected<void, Error> created = owner.popErrorScope("creating a WebGPU image"); !created)
             return created;
     }
     if (sampled) {
-        std::expected<Backend::SampledSlot, Error> slot = owner.allocateSampled(desc.format, desc.width, desc.height, desc.mipLevels);
+        std::expected<Backend::SampledSlot, Error> slot = owner.allocateSampled(desc.format, desc.width, desc.height, desc.mipLevels, attachment);
         if (!slot)
             return std::unexpected(std::move(slot.error()));
         result->sampled = *slot;

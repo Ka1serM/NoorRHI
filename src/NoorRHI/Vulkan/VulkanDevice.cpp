@@ -1,3 +1,4 @@
+#include <array>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -189,6 +190,8 @@ vk::Format getVulkanFormat(const ImageFormat format) {
         return vk::Format::eD32Sfloat;
     case ImageFormat::D32FloatS8Uint:
         return vk::Format::eD32SfloatS8Uint;
+    case ImageFormat::S8Uint:
+        return vk::Format::eS8Uint;
     case ImageFormat::R8Unorm:
         return vk::Format::eR8Unorm;
     case ImageFormat::L8Unorm:
@@ -443,6 +446,13 @@ std::expected<void, Error> VulkanDevice::selectPhysicalDevice(const vk::SurfaceK
         return fail(ErrorCode::Unsupported, "no Vulkan 1.3 device supports buffer device addresses, timeline semaphores, synchronization2, dynamic "
                                             "rendering, bindless descriptor indexing, scalar block layout, shaderInt64, shaderDrawParameters, fragment stores, "
                                             "float atomic add and multi draw indirect with a count");
+    const std::array stencilFormats{vk::Format::eS8Uint, vk::Format::eD24UnormS8Uint, vk::Format::eD32SfloatS8Uint};
+    const auto stencil = std::ranges::find_if(stencilFormats, [this](const vk::Format format) {
+        return static_cast<bool>(physicalDevice.getFormatProperties(format).optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment);
+    });
+    if (stencil == stencilFormats.end())
+        return fail(ErrorCode::Unsupported, "the Vulkan device has no stencil attachment format");
+    stencilFormat = *stencil;
     features.hardwareRayTracing = chosen.rayTracing && allowHardwareRayTracing;
     const vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
     info.api = GraphicsApi::Vulkan;

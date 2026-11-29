@@ -18,6 +18,8 @@ FormatInfo getFormatInfo(const ImageFormat format) {
         return {1, 4, true};
     case ImageFormat::D32FloatS8Uint:
         return {1, 4, true, false, true};
+    case ImageFormat::S8Uint:
+        return {1, 1, true, false, true};
     case ImageFormat::R8Unorm:
     case ImageFormat::L8Unorm:
     case ImageFormat::L8Srgb:

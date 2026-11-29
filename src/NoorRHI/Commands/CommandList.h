@@ -36,6 +36,14 @@ struct RenderTarget {
     std::uint32_t clearStencil = 0;
 };
 
+//! A pass that does not know at its start that it is the last one gives its resolve image at its end.
+struct RenderEnd {
+    const Image* resolve = nullptr;
+    //! False lets the GPU drop the contents after the pass, so a tiled GPU never writes them to memory; the next pass on the image must clear it.
+    bool keepColor = true;
+    bool keepDepth = true;
+};
+
 template <class T>
 concept GpuArguments = std::is_trivially_copyable_v<T>;
 
@@ -62,7 +70,7 @@ public:
     void endConcurrent();
 
     void beginRender(const RenderTarget& target);
-    void endRender();
+    void endRender(const RenderEnd& end = {});
     void setScissor(std::optional<Rect> rect);
     void setStencilReference(std::uint32_t reference);
     template <GpuArguments Arguments = NoArguments>

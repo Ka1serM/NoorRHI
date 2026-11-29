@@ -108,16 +108,25 @@ void CommandList::beginRender(const RenderTarget& target) {
                         "the resolve image needs a multisampled color image and a single-sampled ColorAttachment image of the same size and format"))
         return;
     list->render = {color.getFormat(), target.depth ? target.depth->getFormat() : ImageFormat::Undefined, color.getSamples(), color.getWidth(),
-                    color.getHeight()};
+                    color.getHeight(), target.resolve != nullptr};
     list->beginRender(target);
     list->rendering = true;
 }
 
-void CommandList::endRender() {
+void CommandList::endRender(const RenderEnd& end) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(list->rendering, ErrorCode::InvalidState, "endRender needs an active beginRender"))
         return;
-    list->endRender();
+    const Backend::RenderInfo& render = list->render;
+    if (end.resolve
+        && !list->check(*end.resolve && !render.resolved && render.samples > 1 && end.resolve->getSamples() == 1 && end.resolve->getWidth() == render.width
+                            && end.resolve->getHeight() == render.height && end.resolve->getFormat() == render.colorFormat
+                            && hasUsage(end.resolve->getUsage(), ImageUsage::ColorAttachment),
+                        ErrorCode::InvalidArgument,
+                        "the resolve image of endRender needs a pass with a multisampled color image and no resolve image, and a single-sampled "
+                        "ColorAttachment image of the same size and format"))
+        return;
+    list->endRender(end);
     list->rendering = false;
     list->render = {};
 }

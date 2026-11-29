@@ -203,18 +203,35 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
             .setLoadOp(load)
             .setStoreOp(vk::AttachmentStoreOp::eStore)
             .setClearValue(vk::ClearDepthStencilValue(target.clearDepth, target.clearStencil));
-        rendering.setPDepthAttachment(&depthAttachment);
-        if (getFormatInfo(target.depth->getFormat()).stencil)
+        const vk::ImageAspectFlags aspect = static_cast<const VulkanImage&>(*target.depth->getBackend()).aspect;
+        if (aspect & vk::ImageAspectFlagBits::eDepth)
+            rendering.setPDepthAttachment(&depthAttachment);
+        if (aspect & vk::ImageAspectFlagBits::eStencil)
             rendering.setPStencilAttachment(&depthAttachment);
     }
     pool.commands.beginRendering(rendering);
+    renderColor = *color.view;
+    renderArea = area;
     //! The viewport has a negative height, so clip space Y points up as in WebGPU, D3D and Metal, and one shader draws the same image on each backend.
     pool.commands.setViewport(0, vk::Viewport(0, static_cast<float>(color.height), static_cast<float>(color.width), -static_cast<float>(color.height), 0, 1));
     pool.commands.setScissor(0, area);
     pool.commands.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, 0);
 }
 
-void VulkanCommandList::endRender() {
+void VulkanCommandList::endRender(const RenderEnd& end) {
+    pool.commands.endRendering();
+    if (!end.resolve)
+        return;
+    synchronize(renderStages, renderReadStages);
+    const vk::RenderingAttachmentInfo color = vk::RenderingAttachmentInfo()
+                                                  .setImageView(renderColor)
+                                                  .setImageLayout(vk::ImageLayout::eGeneral)
+                                                  .setLoadOp(vk::AttachmentLoadOp::eLoad)
+                                                  .setStoreOp(end.keepColor ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare)
+                                                  .setResolveMode(vk::ResolveModeFlagBits::eAverage)
+                                                  .setResolveImageView(*static_cast<const VulkanImage&>(*end.resolve->getBackend()).view)
+                                                  .setResolveImageLayout(vk::ImageLayout::eGeneral);
+    pool.commands.beginRendering(vk::RenderingInfo().setRenderArea(renderArea).setLayerCount(1).setColorAttachments(color));
     pool.commands.endRendering();
 }
 

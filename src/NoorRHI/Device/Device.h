@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -60,6 +61,18 @@ public:
     virtual std::vector<std::string> getDeviceExtensions(std::uintptr_t, std::uintptr_t) const { return {}; }
 };
 
+//! What an app asks of a WebGPU device beyond what every WebGPU device has; a Vulkan device has all of it.
+struct DeviceNeeds {
+    //! The buffer and texture limits of the adapter, not the WebGPU defaults, such as a storage binding of 128 MiB.
+    bool adapterLimits = false;
+    //! drawIndirect, which needs the WebGPU feature indirect-first-instance.
+    bool indirectDraws = false;
+    //! The optional WebGPU features, such as float32-filterable, BC compression, 16-bit unorm and storage formats, subgroups and float16.
+    bool optionalFeatures = false;
+
+    bool operator==(const DeviceNeeds&) const = default;
+};
+
 struct DeviceConfig {
     bool enableValidation = false;
     std::string_view applicationName = "NoorRHI";
@@ -68,6 +81,7 @@ struct DeviceConfig {
     std::filesystem::path pipelineDirectory;
     bool hardwareRayTracing = true;
     bool cooperativeMatrices = true;
+    DeviceNeeds needs;
 };
 
 class Device {
@@ -88,5 +102,10 @@ public:
 private:
     std::shared_ptr<Backend::Device> backend;
 };
+
+#if defined(__EMSCRIPTEN__)
+//! The browser gives the GPU only through promises, so a page asks for it here and opens its Device once ready reports success.
+void requestWebGpu(const DeviceNeeds& needs, std::function<void(std::expected<void, Error>)> ready);
+#endif
 
 }

@@ -8,7 +8,6 @@ namespace NoorRHI::Backend {
 
 namespace {
 
-constexpr std::uint32_t initialLayers = 4;
 constexpr std::uint64_t atlasLayerBytes = 4ull << 20;
 constexpr std::uint32_t minimumAtlasSize = 256;
 constexpr std::uint32_t minimumNode = 4;
@@ -70,7 +69,11 @@ std::expected<void, Error> WebGpuDevice::growSampledPool(SampledPool& pool) {
     const std::uint32_t limit = std::min(limits.maxTextureArrayLayers, (1u << 24) - 1);
     if (pool.capacity >= limit)
         return fail(ErrorCode::OutOfMemory, "a WebGPU texture pool holds at most " + std::to_string(limit) + " layers");
-    const std::uint32_t capacity = std::min(pool.capacity == 0 ? (pool.atlas ? 1 : initialLayers) : pool.capacity * 2, limit);
+    //! A pool of window-sized targets grows by one layer, as each layer holds a whole target and an app has only a few of them.
+    return resizeSampledPool(pool, std::min(pool.atlas ? std::max(pool.capacity * 2, 1u) : pool.capacity + 1, limit));
+}
+
+std::expected<void, Error> WebGpuDevice::resizeSampledPool(SampledPool& pool, const std::uint32_t capacity) {
     wgpu::TextureUsage usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::CopySrc;
     if (isRenderable(pool.format))
         usage |= wgpu::TextureUsage::RenderAttachment;
@@ -85,7 +88,7 @@ std::expected<void, Error> WebGpuDevice::growSampledPool(SampledPool& pool) {
         const wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
         for (std::uint32_t level = 0; level < pool.mipLevels; ++level)
             copyLayers(encoder, pool.texture, grown, level,
-                       {getPhysicalExtent(pool.format, pool.width, level), getPhysicalExtent(pool.format, pool.height, level), pool.capacity});
+                       {getPhysicalExtent(pool.format, pool.width, level), getPhysicalExtent(pool.format, pool.height, level), std::min(pool.capacity, capacity)});
         const wgpu::CommandBuffer commands = encoder.Finish();
         queue.Submit(1, &commands);
     }
@@ -98,6 +101,11 @@ std::expected<void, Error> WebGpuDevice::growSampledPool(SampledPool& pool) {
         return created;
     for (std::uint32_t layer = pool.capacity; layer < capacity; ++layer)
         pool.freeNodes[0].insert(makeNode(layer, 0, 0));
+    for (std::uint32_t layer = capacity; layer < pool.capacity; ++layer)
+        pool.freeNodes[0].erase(makeNode(layer, 0, 0));
+    //! Lists bind the pools when they are submitted, so the old texture serves only submitted work, which the browser finishes before it frees the texture.
+    if (pool.texture)
+        pool.texture.Destroy();
     pool.texture = std::move(grown);
     pool.view = std::move(view);
     pool.capacity = capacity;
@@ -124,17 +132,19 @@ std::expected<std::uint64_t, Error> WebGpuDevice::allocateNode(SampledPool& pool
 }
 
 std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageFormat format, const std::uint32_t width, const std::uint32_t height,
-                                                                const std::uint32_t mipLevels) {
+                                                                const std::uint32_t mipLevels, const bool targetShadow) {
     std::lock_guard lock(mutex);
     const FormatInfo info = getFormatInfo(format);
     const std::uint32_t limit = std::bit_floor(limits.maxTextureDimension2D);
-    const bool atlas = !info.depth;
     const bool mipped = mipLevels > 1;
     std::uint32_t nodeWidth = std::max(std::bit_ceil(width), minimumNode);
     std::uint32_t nodeHeight = std::max(std::bit_ceil(height), minimumNode);
     if (mipped)
         nodeWidth = nodeHeight = std::max(nodeWidth, nodeHeight);
-    const std::uint32_t side = std::max({getAtlasSize(format, limit), nodeWidth, nodeHeight});
+    const std::uint32_t atlasSide = getAtlasSize(format, limit);
+    //! A power-of-two node would waste up to three quarters of a window-sized target, and the few target sizes share their pools well.
+    const bool atlas = !info.depth && (mipped || !targetShadow || std::max(nodeWidth, nodeHeight) <= atlasSide);
+    const std::uint32_t side = std::max({atlasSide, nodeWidth, nodeHeight});
     if (atlas && side > limit)
         return fail(ErrorCode::Unsupported, "the image needs a WebGPU texture larger than the device allows");
     const std::uint32_t poolWidth = atlas ? side : width;
@@ -145,7 +155,7 @@ std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageForma
     const auto bindings = std::views::iota(range.first, range.first + range.count);
     const auto matches = [&](const std::uint32_t binding) {
         const SampledPool& pool = sampledPools[binding];
-        return pool.format == format && pool.width == poolWidth && pool.height == poolHeight && pool.mipLevels == poolLevels;
+        return pool.format == format && pool.atlas == atlas && pool.width == poolWidth && pool.height == poolHeight && pool.mipLevels == poolLevels;
     };
     auto found = std::ranges::find_if(bindings, matches);
     if (found == bindings.end())
@@ -215,14 +225,16 @@ void WebGpuDevice::releaseSampled(const SampledSlot& slot) {
         node = makeNode(slot.layer, vertical ? x : x & ~width, vertical ? y & ~height : y);
     }
     pool.freeNodes[depth].insert(node);
+    trimPending = true;
     if (--pool.used != 0)
         return;
+    pool.texture.Destroy();
     pool = {};
     ++version;
 }
 
-std::expected<void, Error> WebGpuDevice::growStoragePool(StoragePool& pool, const std::uint32_t width, const std::uint32_t height,
-                                                         const std::uint32_t capacity) {
+std::expected<void, Error> WebGpuDevice::resizeStoragePool(StoragePool& pool, const std::uint32_t width, const std::uint32_t height,
+                                                           const std::uint32_t capacity) {
     pushErrorScope();
     const wgpu::TextureDescriptor descriptor{.label = "NoorRHI storage pool",
                                              .usage = wgpu::TextureUsage::StorageBinding | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc
@@ -232,7 +244,7 @@ std::expected<void, Error> WebGpuDevice::growStoragePool(StoragePool& pool, cons
     wgpu::Texture grown = device.CreateTexture(&descriptor);
     if (pool.texture) {
         const wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
-        copyLayers(encoder, pool.texture, grown, 0, {pool.width, pool.height, pool.capacity});
+        copyLayers(encoder, pool.texture, grown, 0, {std::min(pool.width, width), std::min(pool.height, height), std::min(pool.capacity, capacity)});
         const wgpu::CommandBuffer commands = encoder.Finish();
         queue.Submit(1, &commands);
     }
@@ -240,6 +252,8 @@ std::expected<void, Error> WebGpuDevice::growStoragePool(StoragePool& pool, cons
     wgpu::TextureView view = grown.CreateView(&viewDescriptor);
     if (std::expected<void, Error> created = popErrorScope("growing a WebGPU storage pool"); !created)
         return created;
+    if (pool.texture)
+        pool.texture.Destroy();
     pool.texture = std::move(grown);
     pool.view = std::move(view);
     pool.width = width;
@@ -257,14 +271,17 @@ std::expected<std::uint32_t, Error> WebGpuDevice::allocateStorageLayer(const std
     const std::uint32_t layer = reuse ? pool.freeLayers.back() : pool.nextLayer;
     if (layer >= storageLayerCapacity)
         return fail(ErrorCode::Unsupported, "a WebGPU storage format holds at most " + std::to_string(storageLayerCapacity) + " storage images");
-    const std::uint32_t capacity = layer < pool.capacity ? pool.capacity : std::min(std::max(initialLayers, pool.capacity * 2), storageLayerCapacity);
+    const std::uint32_t capacity = layer < pool.capacity ? pool.capacity : std::min(std::max(1u, pool.capacity * 2), storageLayerCapacity);
     if (capacity != pool.capacity || width > pool.width || height > pool.height)
-        if (std::expected<void, Error> grown = growStoragePool(pool, std::max(width, pool.width), std::max(height, pool.height), capacity); !grown)
+        if (std::expected<void, Error> grown = resizeStoragePool(pool, std::max(width, pool.width), std::max(height, pool.height), capacity); !grown)
             return std::unexpected(std::move(grown.error()));
     if (reuse)
         pool.freeLayers.pop_back();
     else
         ++pool.nextLayer;
+    if (pool.extents.size() <= layer)
+        pool.extents.resize(layer + 1);
+    pool.extents[layer] = {width, height};
     const std::array<std::uint32_t, 2> extent{width, height};
     queue.WriteBuffer(heaps[0].buffer, storageExtentAddress + (std::uint64_t{index} * storageLayerCapacity + layer) * sizeof(extent), extent.data(),
                       sizeof(extent));
@@ -273,7 +290,52 @@ std::expected<std::uint32_t, Error> WebGpuDevice::allocateStorageLayer(const std
 
 void WebGpuDevice::releaseStorageLayer(const std::uint32_t binding, const std::uint32_t layer) {
     std::lock_guard lock(mutex);
-    storagePools[binding - storagePoolBindings.first].freeLayers.push_back(layer);
+    StoragePool& pool = storagePools[binding - storagePoolBindings.first];
+    pool.freeLayers.push_back(layer);
+    pool.extents[layer] = {};
+    trimPending = true;
+}
+
+std::expected<void, Error> WebGpuDevice::trimStoragePool(StoragePool& pool) {
+    if (!pool.texture)
+        return {};
+    std::uint32_t layers = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    for (std::uint32_t layer = 0; layer < pool.extents.size(); ++layer) {
+        if (pool.extents[layer][0] == 0)
+            continue;
+        layers = layer + 1;
+        width = std::max(width, pool.extents[layer][0]);
+        height = std::max(height, pool.extents[layer][1]);
+    }
+    //! A quarter more layers than the live images hold, and the trim only when they need half the pool, so an image made each frame does not resize it each frame.
+    const std::uint32_t capacity = layers + layers / 4;
+    if (std::uint64_t{capacity} * width * height * 2 > std::uint64_t{pool.capacity} * pool.width * pool.height)
+        return {};
+    std::erase_if(pool.freeLayers, [layers](const std::uint32_t layer) { return layer >= layers; });
+    pool.extents.resize(layers);
+    pool.nextLayer = layers;
+    if (layers != 0)
+        return resizeStoragePool(pool, width, height, capacity);
+    pool.texture.Destroy();
+    pool.texture = nullptr;
+    pool.view = nullptr;
+    pool.width = 0;
+    pool.height = 0;
+    pool.capacity = 0;
+    ++version;
+    return {};
+}
+
+std::expected<void, Error> WebGpuDevice::trimSampledPool(SampledPool& pool) {
+    std::uint32_t layers = pool.capacity;
+    while (layers > 1 && pool.freeNodes[0].contains(makeNode(layers - 1, 0, 0)))
+        --layers;
+    const std::uint32_t capacity = layers + layers / 4;
+    if (capacity * 2 > pool.capacity)
+        return {};
+    return resizeSampledPool(pool, capacity);
 }
 
 TextureRegion WebGpuDevice::getPrimary(const WebGpuImage& image) const {

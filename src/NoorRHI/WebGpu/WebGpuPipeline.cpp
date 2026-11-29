@@ -221,7 +221,7 @@ std::expected<void, Error> WebGpuGraphicsPipeline::wait() {
     return waitCompilation(compilation);
 }
 
-//! Dawn compiles in the background either way, so open() and openAsync() differ only in whether Pipeline waits.
+//! Dawn and the browser compile in the background either way, so open() and openAsync() differ only in whether Pipeline waits; a page cannot wait, so the web creates at once.
 std::expected<std::shared_ptr<ComputePipeline>, Error> openComputePipeline(NoorRHI::Device& device, const Shader& shader, bool) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
@@ -239,12 +239,21 @@ std::expected<std::shared_ptr<ComputePipeline>, Error> openComputePipeline(NoorR
     result->bindings = module->bindings;
     result->compilation.device = owner.shared_from_this();
     std::lock_guard lock(owner.mutex);
+#if defined(__EMSCRIPTEN__)
+    owner.pushErrorScope();
+    result->pipeline = owner.device.CreateComputePipeline(&descriptor);
+    finishCompilation(result->weak_from_this(), wgpu::CreatePipelineAsyncStatus::Success, result->pipeline, {});
+    if (std::expected<void, Error> created = owner.popErrorScope("creating a WebGPU pipeline"); !created)
+        return std::unexpected(std::move(created.error()));
+    return result;
+#else
     result->compilation.future = owner.device.CreateComputePipelineAsync(
         &descriptor, wgpu::CallbackMode::AllowProcessEvents,
         [weak = result->weak_from_this()](const wgpu::CreatePipelineAsyncStatus status, wgpu::ComputePipeline pipeline, const wgpu::StringView message) {
             finishCompilation(weak, status, std::move(pipeline), message);
         });
     return result;
+#endif
 }
 
 std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(NoorRHI::Device& device, const GraphicsPipelineDesc& desc, bool) {
@@ -296,12 +305,21 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     setTarget(*result, desc);
     result->compilation.device = owner.shared_from_this();
     std::lock_guard lock(owner.mutex);
+#if defined(__EMSCRIPTEN__)
+    owner.pushErrorScope();
+    result->pipeline = owner.device.CreateRenderPipeline(&descriptor);
+    finishCompilation(result->weak_from_this(), wgpu::CreatePipelineAsyncStatus::Success, result->pipeline, {});
+    if (std::expected<void, Error> created = owner.popErrorScope("creating a WebGPU pipeline"); !created)
+        return std::unexpected(std::move(created.error()));
+    return result;
+#else
     result->compilation.future = owner.device.CreateRenderPipelineAsync(
         &descriptor, wgpu::CallbackMode::AllowProcessEvents,
         [weak = result->weak_from_this()](const wgpu::CreatePipelineAsyncStatus status, wgpu::RenderPipeline pipeline, const wgpu::StringView message) {
             finishCompilation(weak, status, std::move(pipeline), message);
         });
     return result;
+#endif
 }
 
 }

@@ -46,7 +46,8 @@ struct WebGpuPreparedShader {
 inline constexpr std::size_t argumentAlignment = 16;
 inline constexpr std::uint64_t argumentWindowBytes = 4096;
 inline constexpr std::uint64_t heapReservedBytes = textureTableAddress + std::uint64_t{textureTableCapacity} * 16;
-inline constexpr std::array<std::uint64_t, 2> initialHeapBytes{16ull << 20, 64ull << 10};
+//! The first heap holds the texture table of about 1 MiB and room for a small app; it grows when an app needs more.
+inline constexpr std::array<std::uint64_t, 2> initialHeapBytes{2ull << 20, 64ull << 10};
 inline constexpr std::uint64_t addressOffsetMask = 0xffffffffull;
 inline constexpr std::uint64_t indirectSlotBytes = 16;
 
@@ -86,6 +87,8 @@ struct StoragePool {
     std::uint32_t capacity = 0;
     std::uint32_t nextLayer = 0;
     std::vector<std::uint32_t> freeLayers;
+    //! The size of the image in each layer; a free layer has zero.
+    std::vector<std::array<std::uint32_t, 2>> extents;
 };
 
 struct TextureRegion {
@@ -131,13 +134,15 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     std::expected<void, Error> download(std::uint64_t size, const std::function<void(const wgpu::CommandEncoder&, const wgpu::Buffer&)>& record,
                                         const std::function<void(std::span<const std::byte>)>& read);
     std::expected<Token, Error> submitCommands(const wgpu::CommandBuffer& commands);
+    void lendSurface(WebGpuImage& image);
     std::expected<void, Error> waitFuture(wgpu::Future future);
     std::expected<void, Error> takeError();
-    void recordError(ErrorCode code, std::string message);
+    void recordError(ErrorCode code, const std::string& message);
     void pushErrorScope();
     std::expected<void, Error> popErrorScope(std::string_view operation);
 
-    std::expected<SampledSlot, Error> allocateSampled(ImageFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t mipLevels);
+    //! A target shadow is the sampled copy of a render target, which gets a pool of its exact size when it is larger than an atlas page.
+    std::expected<SampledSlot, Error> allocateSampled(ImageFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t mipLevels, bool targetShadow);
     void releaseSampled(const SampledSlot& slot);
     std::expected<std::uint32_t, Error> allocateStorageLayer(std::uint32_t binding, std::uint32_t width, std::uint32_t height);
     void releaseStorageLayer(std::uint32_t binding, std::uint32_t layer);
@@ -167,6 +172,7 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     bool formatsTier1 = false;
     bool depthStencil = false;
     bool multiDrawIndirect = false;
+    bool indirectDraws = false;
     bool storageImages = false;
     std::array<PoolBindings, sampledPoolBindings.size()> sampledRanges = sampledPoolBindings;
 
@@ -187,6 +193,7 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     wgpu::BindGroup renderGroup;
     wgpu::BindGroup argumentGroup;
     std::uint64_t version = 1;
+    bool trimPending = false;
     std::uint64_t groupVersion = 0;
 
     std::array<SampledPool, bindingCount> sampledPools;
@@ -227,13 +234,19 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
 
 private:
     std::expected<void, Error> createAdapter(const std::filesystem::path& pipelineDirectory);
-    std::expected<void, Error> createDevice(bool validation);
+    std::expected<void, Error> createDevice(const DeviceConfig& config);
     std::expected<void, Error> createLayouts();
     std::expected<void, Error> createEmptyResources();
     std::expected<void, Error> growHeap(BufferMemory memory, std::uint64_t required);
+    std::expected<void, Error> resizeHeap(BufferMemory memory, std::uint64_t size);
     std::expected<void, Error> growSampledPool(SampledPool& pool);
+    std::expected<void, Error> resizeSampledPool(SampledPool& pool, std::uint32_t capacity);
     std::expected<std::uint64_t, Error> allocateNode(SampledPool& pool, std::uint32_t depth);
-    std::expected<void, Error> growStoragePool(StoragePool& pool, std::uint32_t width, std::uint32_t height, std::uint32_t capacity);
+    std::expected<void, Error> resizeStoragePool(StoragePool& pool, std::uint32_t width, std::uint32_t height, std::uint32_t capacity);
+    //! Each heap and pool shrinks to what its live allocations need, so a resize or a closed scene gives its memory back.
+    std::expected<void, Error> trim();
+    std::expected<void, Error> trimStoragePool(StoragePool& pool);
+    std::expected<void, Error> trimSampledPool(SampledPool& pool);
     std::expected<void, Error> replay(const WebGpuCommandList& list, const wgpu::CommandEncoder& encoder,
                                       std::vector<std::shared_ptr<WebGpuTimestampQuery>>& ended);
     void reserve(wgpu::Buffer& buffer, std::uint64_t size, wgpu::BufferUsage usage);
@@ -266,6 +279,8 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
 
     std::shared_ptr<WebGpuDevice> device;
     wgpu::Texture texture;
+    //! A swapchain frame lends its texture, so only an image that made its texture destroys it.
+    bool ownsTexture = false;
     wgpu::TextureFormat nativeFormat = wgpu::TextureFormat::Undefined;
     ImageFormat format = ImageFormat::Undefined;
     std::uint32_t width = 0;
@@ -276,6 +291,10 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
     std::uint32_t storageBinding = 0;
     std::uint32_t storageLayer = 0;
     bool shadowStale = false;
+    //! A swapchain frame takes the surface texture only when its commands replay, because the texture ends when control returns to the browser.
+    wgpu::Surface surface;
+    bool surfaceShown = false;
+    bool surfaceSuboptimal = false;
 };
 
 struct WebGpuSampler final : Sampler {};
@@ -364,6 +383,8 @@ struct BeginRenderCommand {
     float4 clearColor;
     float clearDepth = 1.0f;
     std::uint32_t clearStencil = 0;
+    bool keepColor = true;
+    bool keepDepth = true;
     std::shared_ptr<WebGpuTimestampQuery> beginQuery;
     std::shared_ptr<WebGpuTimestampQuery> endQuery;
     std::vector<CountJob> counts;
@@ -441,7 +462,7 @@ struct WebGpuCommandList final : CommandList {
     void beginConcurrent() override;
     void endConcurrent() override;
     void beginRender(const RenderTarget& target) override;
-    void endRender() override;
+    void endRender(const RenderEnd& end) override;
     void setScissor(const Rect& rect) override;
     void setStencilReference(std::uint32_t reference) override;
     void draw(const GraphicsPipeline& pipeline, std::uint32_t vertexCount, std::uint32_t instanceCount, std::span<const std::byte> arguments) override;
@@ -486,8 +507,8 @@ struct WebGpuSwapchain final : Swapchain {
     SurfaceProvider* provider = nullptr;
     wgpu::Surface surface;
     wgpu::TextureFormat nativeFormat = wgpu::TextureFormat::Undefined;
-    //! A surface texture ends when control returns to the browser, and every WebGPU wait yields to it, so a frame renders here and present copies it to the surface.
-    wgpu::Texture frame;
+    std::weak_ptr<WebGpuImage> lent;
+    bool configured = false;
     std::uint32_t maxFramesInFlight = 1;
     bool transparent = false;
     bool stale = true;

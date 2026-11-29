@@ -29,7 +29,7 @@ else()
     if(EMSCRIPTEN)
         target_link_libraries(NoorRHI PUBLIC noorrhi_webgpu)
         #! iOS Safari gives a page about 300 MB, so the main stack is 16 MB and each worker per core gets 4 MB.
-        target_link_options(NoorRHI INTERFACE -sASYNCIFY -sSTACK_SIZE=16MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB -sINITIAL_MEMORY=64MB -sALLOW_MEMORY_GROWTH=1)
+        target_link_options(NoorRHI INTERFACE -sSTACK_SIZE=16MB -sDEFAULT_PTHREAD_STACK_SIZE=4MB -sINITIAL_MEMORY=64MB -sALLOW_MEMORY_GROWTH=1)
     else()
         target_link_libraries(NoorRHI PUBLIC dawn::webgpu_dawn)
     endif()

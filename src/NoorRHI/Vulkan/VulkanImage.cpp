@@ -83,7 +83,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
     if (external && !owner.exportsMemory)
         return fail(ErrorCode::Unsupported, std::format("the Vulkan device has no {}", Backend::externalMemoryExtension));
-    const vk::FormatFeatureFlags features = owner.physicalDevice.getFormatProperties(Backend::getVulkanFormat(desc.format)).optimalTilingFeatures;
+    const vk::FormatFeatureFlags features = owner.physicalDevice.getFormatProperties(owner.getFormat(desc.format)).optimalTilingFeatures;
     if (depth && !(features & vk::FormatFeatureFlagBits::eDepthStencilAttachment))
         return fail(ErrorCode::Unsupported, "the Vulkan device cannot use this depth format as an attachment");
 
@@ -99,11 +99,13 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
 
     auto result = std::make_shared<Backend::VulkanImage>();
     result->device = owner.shared_from_this();
-    result->format = Backend::getVulkanFormat(desc.format);
+    result->format = owner.getFormat(desc.format);
     result->publicFormat = desc.format;
-    result->aspect = !depth                               ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor)
-                     : getFormatInfo(desc.format).stencil ? vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil
-                                                          : vk::ImageAspectFlags(vk::ImageAspectFlagBits::eDepth);
+    result->aspect = !depth ? vk::ImageAspectFlags(vk::ImageAspectFlagBits::eColor) : vk::ImageAspectFlags();
+    if (depth && Backend::hasDepthComponent(result->format))
+        result->aspect |= vk::ImageAspectFlagBits::eDepth;
+    if (depth && getFormatInfo(desc.format).stencil)
+        result->aspect |= vk::ImageAspectFlagBits::eStencil;
     result->width = desc.width;
     result->height = desc.height;
     result->mipLevels = desc.mipLevels;

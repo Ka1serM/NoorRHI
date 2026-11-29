@@ -41,6 +41,8 @@ enum class ImageFormat : std::uint8_t {
     Bc6hSfloat,
     Bc7Unorm,
     Bc7Srgb,
+    //! A stencil without depth, one byte per sample; RmlUi clips with the stencil only.
+    S8Uint,
 };
 
 enum class ImageUsage : std::uint32_t {
@@ -68,6 +70,10 @@ struct FormatInfo {
 };
 
 FormatInfo getFormatInfo(ImageFormat format);
+//! Depth formats and S8Uint are depth attachments, but only the depth formats have a depth aspect.
+constexpr bool hasDepthAspect(const ImageFormat format) {
+    return format == ImageFormat::D32Float || format == ImageFormat::D32FloatS8Uint;
+}
 std::size_t getLevelByteSize(ImageFormat format, std::uint32_t width, std::uint32_t height);
 std::size_t getImageByteSize(ImageFormat format, std::uint32_t width, std::uint32_t height, std::uint32_t mipLevels);
 //! WebGPU copies from a buffer to an image only with rows of a multiple of 256 bytes.

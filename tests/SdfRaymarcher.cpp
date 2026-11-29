@@ -15,8 +15,6 @@ using namespace NoorRHI;
 
 namespace {
 
-EM_ASYNC_JS(double, waitForAnimationFrame, (), { return await new Promise(requestAnimationFrame); });
-
 class Canvas final : public SurfaceProvider {
 public:
     void measure() {
@@ -38,47 +36,63 @@ private:
     std::uint32_t height = 0;
 };
 
-int report(const Error& error) {
+void report(const Error& error) {
     std::fprintf(stderr, "%s\n", error.message.c_str());
-    return 1;
+    emscripten_cancel_main_loop();
 }
 
-}
+class Raymarcher {
+public:
+    std::expected<void, Error> open() {
+        canvas.measure();
+        if (std::expected<void, Error> opened = device.open({.applicationName = "NoorRHI SDF raymarcher", .presentation = &canvas}); !opened)
+            return opened;
+        if (std::expected<void, Error> opened = swapchain.open(device, canvas, {.presentMode = PresentMode::Vsync}); !opened)
+            return opened;
+        const GraphicsPipelineDesc desc{
+            .vertex = Sdf::vertMain, .fragment = Sdf::fragMain, .state = {.cull = CullMode::None}, .colorFormat = swapchain.getFormat()};
+        return pipeline.open(device, desc);
+    }
 
-int main() {
-    Canvas canvas;
-    canvas.measure();
-    Device device;
-    if (std::expected<void, Error> opened = device.open({.applicationName = "NoorRHI SDF raymarcher", .presentation = &canvas}); !opened)
-        return report(opened.error());
-    Swapchain swapchain;
-    if (std::expected<void, Error> opened = swapchain.open(device, canvas, {.presentMode = PresentMode::Vsync}); !opened)
-        return report(opened.error());
-    GraphicsPipeline pipeline;
-    const GraphicsPipelineDesc desc{
-        .vertex = Sdf::vertMain, .fragment = Sdf::fragMain, .state = {.cull = CullMode::None}, .colorFormat = swapchain.getFormat()};
-    if (std::expected<void, Error> opened = pipeline.open(device, desc); !opened)
-        return report(opened.error());
-
-    const double start = waitForAnimationFrame();
-    while (true) {
-        const double now = waitForAnimationFrame();
+    std::expected<void, Error> draw() {
         canvas.measure();
         std::expected<Frame, Error> frame = swapchain.acquire();
         if (!frame)
-            return report(frame.error());
+            return std::unexpected(std::move(frame.error()));
         if (!*frame)
-            continue;
+            return {};
         const Image& image = frame->getImage();
         const Sdf::Arguments arguments{.resolution = {static_cast<float>(image.getWidth()), static_cast<float>(image.getHeight())},
-                                       .time = static_cast<float>((now - start) / 1000.0)};
+                                       .time = static_cast<float>((emscripten_get_now() - start) / 1000.0)};
         CommandList list(device);
         list.beginRender({.color = &image});
         list.draw(pipeline, 3, 1, arguments);
         list.endRender();
         if (std::expected<Token, Error> token = device.submit(std::move(list)); !token)
-            return report(token.error());
-        if (std::expected<void, Error> presented = swapchain.present(std::move(*frame)); !presented)
-            return report(presented.error());
+            return std::unexpected(std::move(token.error()));
+        return swapchain.present(std::move(*frame));
     }
+
+private:
+    Canvas canvas;
+    Device device;
+    Swapchain swapchain;
+    GraphicsPipeline pipeline;
+    double start = emscripten_get_now();
+};
+
+}
+
+int main() {
+    requestWebGpu([](std::expected<void, Error> ready) {
+        if (!ready)
+            return report(ready.error());
+        static Raymarcher raymarcher;
+        if (std::expected<void, Error> opened = raymarcher.open(); !opened)
+            return report(opened.error());
+        emscripten_set_main_loop([] {
+            if (std::expected<void, Error> drawn = raymarcher.draw(); !drawn)
+                report(drawn.error());
+        }, 0, false);
+    });
 }

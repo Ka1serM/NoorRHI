@@ -103,7 +103,13 @@ void WebGpuCommandList::beginRender(const RenderTarget& target) {
     commands.emplace_back(std::move(begin));
 }
 
-void WebGpuCommandList::endRender() {
+void WebGpuCommandList::endRender(const RenderEnd& end) {
+    //! The pass replays at submit, so its start still takes the resolve image and the store operations.
+    auto& begin = std::get<BeginRenderCommand>(commands[renderBegin]);
+    if (end.resolve)
+        begin.resolve = getImage(*end.resolve->getBackend());
+    begin.keepColor = end.keepColor;
+    begin.keepDepth = end.keepDepth;
     commands.emplace_back(EndRenderCommand{});
 }
 
@@ -137,6 +143,8 @@ void WebGpuCommandList::drawIndexed(const GraphicsPipeline& pipeline, const std:
 //! A render pass reads draws only from the plain heap, so a draw with a count copies its draws there before the pass and zeroes the instances past the count.
 void WebGpuCommandList::drawIndirect(const GraphicsPipeline& pipeline, const IndirectDraw& draw, const std::span<const std::byte> data) {
     constexpr std::uint32_t maxCountedDraws = 65535u * 64u;
+    if (!check(device->indirectDraws, ErrorCode::Unsupported, "indirect draws need a device that opens with DeviceNeeds::indirectDraws"))
+        return;
     if (!check(draw.indices == 0 || isPlain(draw.indices), ErrorCode::InvalidArgument, "on WebGPU the indices of a draw are in a plain buffer of this device"))
         return;
     DrawCommand command{.pipeline = static_cast<const WebGpuGraphicsPipeline&>(pipeline).shared_from_this(),
@@ -382,21 +390,24 @@ struct Replayer {
         wgpu::RenderPassColorAttachment colorAttachment{
             .view = command.color->createView(color),
             .loadOp = load,
-            .storeOp = wgpu::StoreOp::Store,
+            .storeOp = command.keepColor ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard,
             .clearValue = {command.clearColor.x, command.clearColor.y, command.clearColor.z, command.clearColor.w},
         };
         if (command.resolve)
             colorAttachment.resolveTarget = command.resolve->createView(device.getPrimary(*command.resolve));
+        const wgpu::StoreOp depthStore = command.keepDepth ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard;
         wgpu::RenderPassDepthStencilAttachment depthAttachment;
-        if (command.depth) {
+        if (command.depth)
             depthAttachment.view = command.depth->createView(device.getPrimary(*command.depth));
+        //! The browser reads the clear value even for a stencil without depth, and it refuses the NaN that marks it unset.
+        depthAttachment.depthClearValue = command.clearDepth;
+        if (command.depth && hasDepthAspect(command.depth->format)) {
             depthAttachment.depthLoadOp = load;
-            depthAttachment.depthStoreOp = wgpu::StoreOp::Store;
-            depthAttachment.depthClearValue = command.clearDepth;
+            depthAttachment.depthStoreOp = depthStore;
         }
         if (command.depth && getFormatInfo(command.depth->format).stencil) {
             depthAttachment.stencilLoadOp = load;
-            depthAttachment.stencilStoreOp = wgpu::StoreOp::Store;
+            depthAttachment.stencilStoreOp = depthStore;
             depthAttachment.stencilClearValue = command.clearStencil;
         }
         const std::shared_ptr<WebGpuTimestampQuery>& query = command.beginQuery ? command.beginQuery : command.endQuery;
@@ -621,6 +632,15 @@ struct Replayer {
 std::expected<void, Error> WebGpuDevice::replay(const WebGpuCommandList& list, const wgpu::CommandEncoder& encoder,
                                                 std::vector<std::shared_ptr<WebGpuTimestampQuery>>& ended) {
     updateBindGroups();
+    for (const RecordedCommand& command : list.commands) {
+        if (const auto* begin = std::get_if<BeginRenderCommand>(&command)) {
+            lendSurface(*begin->color);
+            if (begin->resolve)
+                lendSurface(*begin->resolve);
+        }
+        if (const auto* copy = std::get_if<CopyCommand>(&command))
+            lendSurface(*copy->destination);
+    }
     Replayer replayer(*this, encoder, ended);
     for (const RecordedCommand& command : list.commands)
         if (std::expected<void, Error> replayed = std::visit(replayer, command); !replayed)

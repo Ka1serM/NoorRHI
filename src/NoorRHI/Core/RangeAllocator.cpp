@@ -55,6 +55,22 @@ void RangeAllocator::release(std::uint64_t offset, std::uint64_t length) {
     insert(offset, length);
 }
 
+std::uint64_t RangeAllocator::getUsedEnd() const {
+    if (byOffset.empty())
+        return size;
+    const auto& [offset, length] = *byOffset.rbegin();
+    return offset + length == size ? offset : size;
+}
+
+void RangeAllocator::shrink(const std::uint64_t newSize) {
+    const std::uint64_t offset = getUsedEnd();
+    if (offset < size)
+        erase(std::prev(byOffset.end()));
+    size = newSize;
+    if (offset < newSize)
+        insert(offset, newSize - offset);
+}
+
 void RangeAllocator::grow(const std::uint64_t newSize) {
     const std::uint64_t oldSize = size;
     size = newSize;

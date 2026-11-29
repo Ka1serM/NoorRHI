@@ -5,10 +5,6 @@
 #include "NoorRHI/Present/Swapchain.h"
 #include "NoorRHI/WebGpu/WebGpu.h"
 
-#if defined(__EMSCRIPTEN__)
-#include <emscripten/emscripten.h>
-#endif
-
 namespace NoorRHI::Backend {
 
 namespace {
@@ -133,14 +129,13 @@ std::expected<void, Error> WebGpuSwapchain::configure() {
     if (!publicFormat)
         return fail(ErrorCode::Unsupported, "the swapchain format has no NoorRHI image format");
     const wgpu::PresentMode presentMode = choosePresentMode(capabilities, requestedMode);
-    const wgpu::TextureDescriptor frameDescriptor{
-        .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst,
-        .size = {extentWidth, extentHeight, 1},
-        .format = *chosen};
-    frame = device->device.CreateTexture(&frameDescriptor);
+    //! A second configure without unconfigure makes Chrome keep the old canvas textures, about 15 MB per resize.
+    if (configured)
+        surface.Unconfigure();
+    configured = true;
     const wgpu::SurfaceConfiguration configuration{.device = device->device,
                                                    .format = *chosen,
-                                                   .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopyDst,
+                                                   .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst,
                                                    .width = extentWidth,
                                                    .height = extentHeight,
                                                    .alphaMode = chooseAlphaMode(capabilities, transparent),
@@ -175,6 +170,10 @@ std::expected<bool, Error> WebGpuSwapchain::waitForSlot(const bool block) {
         }
         if (inFlight.size() < maxFramesInFlight)
             return true;
+#if defined(__EMSCRIPTEN__)
+        //! A page cannot wait for the GPU; requestAnimationFrame paces the frames, and the browser holds the work back.
+        return true;
+#endif
         if (!block)
             return false;
         if (std::expected<void, Error> waited = device->wait(inFlight.front()); !waited)
@@ -205,12 +204,13 @@ std::expected<std::optional<AcquiredImage>, Error> WebGpuSwapchain::acquire(cons
         return std::nullopt;
     auto wrapped = std::make_shared<WebGpuImage>();
     wrapped->device = device;
-    wrapped->texture = frame;
+    wrapped->surface = surface;
     wrapped->nativeFormat = nativeFormat;
     wrapped->format = format;
     wrapped->width = width;
     wrapped->height = height;
     acquired = true;
+    lent = wrapped;
     return AcquiredImage{std::move(wrapped), ++generation, 0};
 }
 
@@ -219,47 +219,20 @@ std::expected<void, Error> WebGpuSwapchain::present(const std::uint32_t index, s
     if (!acquired || index != generation)
         return fail(ErrorCode::InvalidArgument, "the frame belongs to an older swapchain");
     acquired = false;
-    wgpu::SurfaceTexture current;
-    surface.GetCurrentTexture(&current);
-    switch (current.status) {
-    case wgpu::SurfaceGetCurrentTextureStatus::SuccessOptimal:
-        break;
-    //! A suboptimal surface still presents correctly, so the reconfigure waits for the next acquire.
-    case wgpu::SurfaceGetCurrentTextureStatus::SuccessSuboptimal:
+    const std::shared_ptr<WebGpuImage> frame = lent.lock();
+    lent.reset();
+    //! A frame that no command drew has no texture, and the canvas keeps its last frame.
+    if (!frame || !frame->texture)
+        return device->takeError();
+    if (!frame->surfaceShown || frame->surfaceSuboptimal)
         stale = true;
-        break;
-    case wgpu::SurfaceGetCurrentTextureStatus::Timeout:
-        return {};
-    case wgpu::SurfaceGetCurrentTextureStatus::Outdated:
-    case wgpu::SurfaceGetCurrentTextureStatus::Lost:
-        stale = true;
-        return {};
-    default:
-        return fail(ErrorCode::DeviceLost, "the WebGPU surface gives no texture");
-    }
-    //! In the browser the canvas can change size before the window reports it. The frame still shows, cut to the canvas, and the next
-    //! acquire reconfigures; dropping it would leave the cleared canvas blank for as long as the sizes disagree.
-    const std::uint32_t canvasWidth = current.texture.GetWidth();
-    const std::uint32_t canvasHeight = current.texture.GetHeight();
-    if (canvasWidth != width || canvasHeight != height)
-        stale = true;
-    std::expected<Token, Error> token;
+    if (!frame->surfaceShown)
+        return device->takeError();
     {
         std::lock_guard deviceLock(device->mutex);
-        const wgpu::CommandEncoder encoder = device->device.CreateCommandEncoder();
-        const wgpu::TexelCopyTextureInfo source{.texture = frame};
-        const wgpu::TexelCopyTextureInfo destination{.texture = current.texture};
-        const wgpu::Extent3D extent{std::min(width, canvasWidth), std::min(height, canvasHeight), 1};
-        encoder.CopyTextureToTexture(&source, &destination, &extent);
-        token = device->submitCommands(encoder.Finish());
+        inFlight.push_back(Token{device->submitted, Queue::Graphics});
     }
-    if (!token)
-        return std::unexpected(std::move(token.error()));
-    inFlight.push_back(*token);
-#if defined(__EMSCRIPTEN__)
-    //! The browser shows the canvas only after control returns to the event loop.
-    emscripten_sleep(0);
-#else
+#if !defined(__EMSCRIPTEN__)
     if (surface.Present() != wgpu::Status::Success)
         stale = true;
 #endif

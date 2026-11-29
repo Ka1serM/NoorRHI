@@ -17,7 +17,7 @@ std::expected<void, Error> Backend::checkImageDesc(const ImageDesc& desc) {
     if (hasUsage(desc.usage, ImageUsage::DepthAttachment) != info.depth)
         return fail(ErrorCode::InvalidArgument, "depth formats need DepthAttachment usage and DepthAttachment usage needs a depth format");
     if (info.stencil && !attachmentOnly)
-        return fail(ErrorCode::InvalidArgument, "D32FloatS8Uint images are attachments only");
+        return fail(ErrorCode::InvalidArgument, "stencil images are attachments only");
     if (desc.mipLevels == 0 || desc.mipLevels > static_cast<std::uint32_t>(std::bit_width(std::max(desc.width, desc.height))))
         return fail(ErrorCode::InvalidArgument, "the mip level count must be between one and the full chain of the extent");
     if (desc.mipLevels > 1 && desc.usage != ImageUsage::Sampled)

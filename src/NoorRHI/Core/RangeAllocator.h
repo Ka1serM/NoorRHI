@@ -14,6 +14,10 @@ public:
     std::optional<std::uint64_t> allocate(std::uint64_t size, std::uint64_t alignment);
     void release(std::uint64_t offset, std::uint64_t size);
     void grow(std::uint64_t newSize);
+    //! The end of the last allocated range; the space after it is free.
+    std::uint64_t getUsedEnd() const;
+    //! Cuts free space from the end; newSize is at least getUsedEnd().
+    void shrink(std::uint64_t newSize);
     std::uint64_t getSize() const { return size; }
     bool isEmpty() const { return byOffset.size() == 1 && byOffset.begin()->second == size; }
 

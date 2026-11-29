@@ -306,9 +306,10 @@ std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& ow
     constexpr std::array dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor, vk::DynamicState::eStencilReference};
     const vk::PipelineDynamicStateCreateInfo dynamic({}, dynamicStates);
     const vk::Format colorFormat = getVulkanFormat(desc.colorFormat);
-    vk::PipelineRenderingCreateInfo rendering({}, colorFormat, getVulkanFormat(desc.depthFormat));
+    const vk::Format depthFormat = owner.getFormat(desc.depthFormat);
+    vk::PipelineRenderingCreateInfo rendering({}, colorFormat, hasDepthComponent(depthFormat) ? depthFormat : vk::Format::eUndefined);
     if (getFormatInfo(desc.depthFormat).stencil)
-        rendering.stencilAttachmentFormat = rendering.depthAttachmentFormat;
+        rendering.stencilAttachmentFormat = depthFormat;
 
     vk::GraphicsPipelineCreateInfo info;
     info.setStages(stages)
