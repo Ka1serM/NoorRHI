@@ -17,6 +17,7 @@ inline constexpr std::uint32_t storageLayerCapacity = 256;
 inline constexpr std::uint64_t textureTableAddress = 14592;
 inline constexpr std::uint32_t textureTableCapacity = 65536;
 inline constexpr std::uint32_t samplerNearestBit = 16;
+inline constexpr std::uint32_t srgbEntryBit = 65536;
 inline constexpr std::uint32_t samplerAnisotropyShift = 5;
 inline constexpr std::uint32_t bindingCount = 59;
 

@@ -1,3 +1,4 @@
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -11,12 +12,14 @@ namespace NoorRHI {
 
 namespace {
 
-//! The device declares only the float pools that its limits allow, so the other float pools move onto the first one.
-std::expected<void, Error> moveFloatPools(WgslModule& module, const Backend::PoolBindings used) {
-    const Backend::PoolBindings declared = Backend::sampledPoolBindings[static_cast<std::size_t>(Backend::PoolKind::Float)];
-    for (std::uint32_t binding = used.first + used.count; binding < declared.first + declared.count; ++binding)
-        if (std::expected<void, Error> moved = module.moveBinding(0, binding, declared.first); !moved)
-            return moved;
+//! The device declares only the pools of each kind that its limits allow, so the other pools of a kind move onto its first one.
+std::expected<void, Error> moveUnusedPools(WgslModule& module, const std::array<Backend::PoolBindings, Backend::sampledPoolBindings.size()>& used) {
+    for (std::size_t kind = 0; kind < used.size(); ++kind) {
+        const Backend::PoolBindings declared = Backend::sampledPoolBindings[kind];
+        for (std::uint32_t binding = used[kind].first + used[kind].count; binding < declared.first + declared.count; ++binding)
+            if (std::expected<void, Error> moved = module.moveBinding(0, binding, declared.first); !moved)
+                return moved;
+    }
     return {};
 }
 
@@ -99,7 +102,7 @@ std::expected<Backend::WebGpuPreparedShader, Error> translateModule(const Backen
         return fail(ErrorCode::Unsupported, "subgroup shuffles on WebGPU need subgroups of at least 8 lanes");
     if (!owner.storageImages && text.contains("texture_storage_"))
         return fail(ErrorCode::Unsupported, "a WebGPU shader with storage images needs the texture-formats-tier2 feature");
-    if (std::expected<void, Error> moved = moveFloatPools(wgsl, owner.sampledRanges[static_cast<std::size_t>(Backend::PoolKind::Float)]); !moved)
+    if (std::expected<void, Error> moved = moveUnusedPools(wgsl, owner.sampledRanges); !moved)
         return std::unexpected(std::move(moved.error()));
     Backend::BindingSet bindings;
     for (const std::uint32_t binding : wgsl.listBindings(0))

@@ -17,6 +17,8 @@ STORAGE_EXTENT_ADDRESS = 256
 STORAGE_LAYER_CAPACITY = 256
 TEXTURE_TABLE_CAPACITY = 65536
 SAMPLER_NEAREST_BIT = 16
+#! The bit in the level word of a texture table entry that marks an sRGB image in a linear pool.
+SRGB_ENTRY_BIT = 1 << 16
 SAMPLER_ANISOTROPY_SHIFT = 5
 
 #! Chrome gives at most 48 sampled textures per stage.
@@ -131,6 +133,7 @@ def generate_shader():
     lines.append("")
     lines.append(f"static const uint noorrhi_texture_table = {TEXTURE_TABLE_ADDRESS}u;")
     lines.append(f"static const uint noorrhi_sampler_nearest_bit = {SAMPLER_NEAREST_BIT}u;")
+    lines.append(f"static const uint noorrhi_srgb_entry_bit = {SRGB_ENTRY_BIT}u;")
     lines.append(f"static const uint noorrhi_sampler_anisotropy_shift = {SAMPLER_ANISOTROPY_SHIFT}u;")
     return "\n".join(lines) + "\n"
 
@@ -150,6 +153,7 @@ def generate_header():
     lines.append(f"inline constexpr std::uint64_t textureTableAddress = {TEXTURE_TABLE_ADDRESS};")
     lines.append(f"inline constexpr std::uint32_t textureTableCapacity = {TEXTURE_TABLE_CAPACITY};")
     lines.append(f"inline constexpr std::uint32_t samplerNearestBit = {SAMPLER_NEAREST_BIT};")
+    lines.append(f"inline constexpr std::uint32_t srgbEntryBit = {SRGB_ENTRY_BIT};")
     lines.append(f"inline constexpr std::uint32_t samplerAnisotropyShift = {SAMPLER_ANISOTROPY_SHIFT};")
     lines.append(f"inline constexpr std::uint32_t bindingCount = {end};")
     lines.append("")

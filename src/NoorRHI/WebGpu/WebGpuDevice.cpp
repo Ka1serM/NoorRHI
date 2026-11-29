@@ -542,10 +542,18 @@ std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config
     features.shaderFloat16 = device.HasFeature(wgpu::FeatureName::ShaderF16);
     storageImages = device.HasFeature(wgpu::FeatureName::TextureFormatsTier2) && limits.maxStorageTexturesPerShaderStage >= storagePoolBindings.count;
     PoolBindings& floatPools = sampledRanges[static_cast<std::size_t>(PoolKind::Float)];
-    const std::uint32_t otherPools = sampledTextureCount - floatPools.count;
+    //! Below the 48 sampled textures of Chrome, the depth and integer images get the fewest pools that hold them, and the float pools get the rest.
+    if (limits.maxSampledTexturesPerShaderStage < sampledTextureCount) {
+        sampledRanges[static_cast<std::size_t>(PoolKind::Unfilterable)].count = 2;
+        sampledRanges[static_cast<std::size_t>(PoolKind::Uint)].count = 1;
+    }
+    const std::uint32_t otherPools =
+        sampledRanges[static_cast<std::size_t>(PoolKind::Unfilterable)].count + sampledRanges[static_cast<std::size_t>(PoolKind::Uint)].count;
     if (limits.maxSampledTexturesPerShaderStage <= otherPools)
         return fail(ErrorCode::Unsupported, "the WebGPU device needs more than " + std::to_string(otherPools) + " sampled textures per shader stage");
     floatPools.count = std::min(floatPools.count, limits.maxSampledTexturesPerShaderStage - otherPools);
+    //! Each BC format takes a float pool, which leaves too few pools for the other formats and the targets of a device with the 16 sampled textures of the WebGPU defaults.
+    features.blockCompression = features.blockCompression && floatPools.count >= 16;
     indirectDraws = config.needs.indirectDraws;
     if (indirectDraws && !device.HasFeature(wgpu::FeatureName::IndirectFirstInstance))
         return fail(ErrorCode::Unsupported, "the WebGPU device has no indirect-first-instance");

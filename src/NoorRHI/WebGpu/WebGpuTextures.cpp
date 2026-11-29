@@ -21,6 +21,45 @@ PoolKind getPoolKind(const ImageFormat format, const bool float32Filterable) {
     return float32 && !float32Filterable ? PoolKind::Unfilterable : PoolKind::Float;
 }
 
+//! An sRGB image lives in the pool of its linear format, and the shader decodes it, so the two formats share one binding.
+ImageFormat getLinearFormat(const ImageFormat format) {
+    switch (format) {
+    case ImageFormat::Rgba8Srgb:
+        return ImageFormat::Rgba8Unorm;
+    case ImageFormat::Bgra8Srgb:
+        return ImageFormat::Bgra8Unorm;
+    case ImageFormat::Bc1Srgb:
+        return ImageFormat::Bc1Unorm;
+    case ImageFormat::Bc2Srgb:
+        return ImageFormat::Bc2Unorm;
+    case ImageFormat::Bc3Srgb:
+        return ImageFormat::Bc3Unorm;
+    case ImageFormat::Bc7Srgb:
+        return ImageFormat::Bc7Unorm;
+    default:
+        return format;
+    }
+}
+
+ImageFormat getSrgbFormat(const ImageFormat format) {
+    switch (format) {
+    case ImageFormat::Rgba8Unorm:
+        return ImageFormat::Rgba8Srgb;
+    case ImageFormat::Bgra8Unorm:
+        return ImageFormat::Bgra8Srgb;
+    case ImageFormat::Bc1Unorm:
+        return ImageFormat::Bc1Srgb;
+    case ImageFormat::Bc2Unorm:
+        return ImageFormat::Bc2Srgb;
+    case ImageFormat::Bc3Unorm:
+        return ImageFormat::Bc3Srgb;
+    case ImageFormat::Bc7Unorm:
+        return ImageFormat::Bc7Srgb;
+    default:
+        return ImageFormat::Undefined;
+    }
+}
+
 std::uint32_t getPhysicalExtent(const ImageFormat format, const std::uint32_t extent, const std::uint32_t level) {
     return static_cast<std::uint32_t>(alignUp(std::max(extent >> level, 1u), getFormatInfo(format).blockExtent));
 }
@@ -78,11 +117,15 @@ std::expected<void, Error> WebGpuDevice::resizeSampledPool(SampledPool& pool, co
     if (isRenderable(pool.format))
         usage |= wgpu::TextureUsage::RenderAttachment;
     pushErrorScope();
+    //! The sRGB view renders the mip levels of an sRGB image in linear light.
+    const wgpu::TextureFormat srgbFormat = getWebGpuFormat(getSrgbFormat(pool.format));
     const wgpu::TextureDescriptor descriptor{.label = "NoorRHI sampled pool",
                                              .usage = usage,
                                              .size = {pool.width, pool.height, capacity},
                                              .format = getWebGpuFormat(pool.format),
-                                             .mipLevelCount = pool.mipLevels};
+                                             .mipLevelCount = pool.mipLevels,
+                                             .viewFormatCount = srgbFormat == wgpu::TextureFormat::Undefined ? 0u : 1u,
+                                             .viewFormats = &srgbFormat};
     wgpu::Texture grown = device.CreateTexture(&descriptor);
     if (pool.texture) {
         const wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
@@ -135,6 +178,7 @@ std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageForma
                                                                 const std::uint32_t mipLevels, const bool targetShadow) {
     std::lock_guard lock(mutex);
     const FormatInfo info = getFormatInfo(format);
+    const ImageFormat poolFormat = getLinearFormat(format);
     const std::uint32_t limit = std::bit_floor(limits.maxTextureDimension2D);
     const bool mipped = mipLevels > 1;
     std::uint32_t nodeWidth = std::max(std::bit_ceil(width), minimumNode);
@@ -149,13 +193,14 @@ std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageForma
         return fail(ErrorCode::Unsupported, "the image needs a WebGPU texture larger than the device allows");
     const std::uint32_t poolWidth = atlas ? side : width;
     const std::uint32_t poolHeight = atlas ? side : height;
-    const std::uint32_t poolLevels = !mipped ? 1 : static_cast<std::uint32_t>(std::bit_width(side)) - (info.blockExtent > 1 ? 2 : 0);
+    //! Every atlas pool has the full mip chain, so the images with and without mip levels of a format share it.
+    const std::uint32_t poolLevels = !atlas ? 1 : static_cast<std::uint32_t>(std::bit_width(side)) - (info.blockExtent > 1 ? 2 : 0);
 
     const PoolBindings range = sampledRanges[static_cast<std::size_t>(getPoolKind(format, float32Filterable))];
     const auto bindings = std::views::iota(range.first, range.first + range.count);
     const auto matches = [&](const std::uint32_t binding) {
         const SampledPool& pool = sampledPools[binding];
-        return pool.format == format && pool.atlas == atlas && pool.width == poolWidth && pool.height == poolHeight && pool.mipLevels == poolLevels;
+        return pool.format == poolFormat && pool.atlas == atlas && pool.width >= poolWidth && pool.height >= poolHeight;
     };
     auto found = std::ranges::find_if(bindings, matches);
     if (found == bindings.end())
@@ -167,7 +212,7 @@ std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageForma
 
     SampledPool& pool = sampledPools[*found];
     if (pool.format == ImageFormat::Undefined) {
-        pool.format = format;
+        pool.format = poolFormat;
         pool.width = poolWidth;
         pool.height = poolHeight;
         pool.mipLevels = poolLevels;
@@ -196,14 +241,14 @@ std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageForma
                      .x = getNodeX(*node),
                      .y = getNodeY(*node),
                      .depth = depth,
-                     .levels = std::min({mipLevels, poolLevels, storedLevels})};
+                     .levels = std::min({mipLevels, pool.mipLevels, storedLevels})};
     if (!freeTextureIndices.empty()) {
         slot.index = freeTextureIndices.back();
         freeTextureIndices.pop_back();
     } else {
         slot.index = nextTextureIndex++;
     }
-    const std::array<std::uint32_t, 4> entry{slot.binding | slot.layer << 8, slot.x | slot.y << 16, width | height << 16, slot.levels};
+    const std::array<std::uint32_t, 4> entry{slot.binding | slot.layer << 8, slot.x | slot.y << 16, width | height << 16, slot.levels | (poolFormat != format ? srgbEntryBit : 0u)};
     queue.WriteBuffer(heaps[0].buffer, textureTableAddress + std::uint64_t{slot.index} * sizeof(entry), entry.data(), sizeof(entry));
     return slot;
 }

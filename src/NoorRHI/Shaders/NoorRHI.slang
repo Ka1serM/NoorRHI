@@ -126,6 +126,7 @@ struct NoorRHITexture {
     uint2 origin;
     uint2 size;
     float maxLod;
+    bool srgb;
 
     __init(uint handle) {
         uint4 entry = noorrhi_heap_load<uint4>(noorrhi_texture_table + handle * 16u);
@@ -133,7 +134,16 @@ struct NoorRHITexture {
         layer = entry.x >> 8u;
         origin = uint2(entry.y & 0xffffu, entry.y >> 16u);
         size = uint2(entry.z & 0xffffu, entry.z >> 16u);
-        maxLod = float(max(entry.w, 1u) - 1u);
+        maxLod = float(max(entry.w & 0xffffu, 1u) - 1u);
+        srgb = (entry.w & noorrhi_srgb_entry_bit) != 0u;
+    }
+
+    float4 decode(float4 color) {
+        if (!srgb)
+            return color;
+        float3 low = color.rgb / 12.92;
+        float3 high = pow((color.rgb + 0.055) / 1.055, float3(2.4));
+        return float4(lerp(high, low, step(color.rgb, float3(0.04045))), color.a);
     }
 
     uint2 getSize(uint mip) { return max(size >> mip, uint2(1u)); }
@@ -183,8 +193,8 @@ public struct TextureHandle {
         float level = min(lod, texture.maxLod);
         float2 texel = texture.getTexel(sampler.value, uv, level);
         if (noorrhi_is_nearest(sampler.value))
-            return texture.loadNearest(texel, level);
-        return noorrhi_sample_level_pool(texture.binding, texel, float(texture.layer), level);
+            return texture.decode(texture.loadNearest(texel, level));
+        return texture.decode(noorrhi_sample_level_pool(texture.binding, texel, float(texture.layer), level));
     }
     public float4 SampleGrad(SamplerHandle sampler, float2 uv, float2 ddx, float2 ddy) {
         NoorRHITexture texture = NoorRHITexture(value);
@@ -201,13 +211,13 @@ public struct TextureHandle {
         }
         float2 texel = texture.getTexel(sampler.value, uv, lod);
         if (noorrhi_is_nearest(sampler.value))
-            return texture.loadNearest(texel, lod);
-        return noorrhi_sample_grad_pool(texture.binding, texel, float(texture.layer), dx, dy);
+            return texture.decode(texture.loadNearest(texel, lod));
+        return texture.decode(noorrhi_sample_grad_pool(texture.binding, texel, float(texture.layer), dx, dy));
     }
     public float4 Sample(SamplerHandle sampler, float2 uv) { return SampleGrad(sampler, uv, ddx(uv), ddy(uv)); }
     public float4 Load(int2 coord, int mip = 0) {
         NoorRHITexture texture = NoorRHITexture(value);
-        return noorrhi_load_pool(texture.binding, coord + int2(texture.origin >> uint(mip)), int(texture.layer), mip);
+        return texture.decode(noorrhi_load_pool(texture.binding, coord + int2(texture.origin >> uint(mip)), int(texture.layer), mip));
     }
     public uint2 GetDimensions(uint mip = 0) { return NoorRHITexture(value).getSize(mip); }
 }

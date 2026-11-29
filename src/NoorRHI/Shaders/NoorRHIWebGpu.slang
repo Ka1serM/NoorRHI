@@ -279,4 +279,5 @@ uint2 noorrhi_storage_dimensions(uint handle) {
 
 static const uint noorrhi_texture_table = 14592u;
 static const uint noorrhi_sampler_nearest_bit = 16u;
+static const uint noorrhi_srgb_entry_bit = 65536u;
 static const uint noorrhi_sampler_anisotropy_shift = 5u;
