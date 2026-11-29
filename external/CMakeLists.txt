@@ -26,6 +26,9 @@ if(EMSCRIPTEN)
     set(DAWN_FETCH_DEPENDENCIES OFF CACHE BOOL "" FORCE)
     set(DAWN_BUILD_SAMPLES OFF CACHE BOOL "" FORCE)
     set(DAWN_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    #! A web build cross-compiles, so protobuf, and the Tint IR binary format that needs it, would need a host protoc; the web bindings use neither.
+    set(DAWN_BUILD_PROTOBUF OFF CACHE BOOL "" FORCE)
+    set(TINT_BUILD_IR_BINARY OFF CACHE BOOL "" FORCE)
     set(DAWN_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     #! Dawn's third-party code warns a lot and is not ours to fix.
     add_compile_options(-w)
