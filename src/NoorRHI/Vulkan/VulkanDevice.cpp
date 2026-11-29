@@ -535,6 +535,8 @@ std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config
     base.features.shaderInt16 = supported.get<vk::PhysicalDeviceFeatures2>().features.shaderInt16;
     base.features.samplerAnisotropy = supported.get<vk::PhysicalDeviceFeatures2>().features.samplerAnisotropy;
     base.features.fillModeNonSolid = supported.get<vk::PhysicalDeviceFeatures2>().features.fillModeNonSolid;
+    base.features.textureCompressionBC = supported.get<vk::PhysicalDeviceFeatures2>().features.textureCompressionBC;
+    features.blockCompression = base.features.textureCompressionBC;
     vk::PhysicalDeviceVulkan11Features features11;
     features11.shaderDrawParameters = vk::True;
     features11.storageBuffer16BitAccess = supported.get<vk::PhysicalDeviceVulkan11Features>().storageBuffer16BitAccess;

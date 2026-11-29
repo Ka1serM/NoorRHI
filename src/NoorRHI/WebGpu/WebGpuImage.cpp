@@ -49,7 +49,7 @@ std::expected<void, Error> checkSupport(const Backend::WebGpuDevice& device, con
         return fail(ErrorCode::Unsupported, "a sampled L8Unorm image needs the WebGPU texture-component-swizzle feature");
     if (format == ImageFormat::D32FloatS8Uint && !device.depthStencil)
         return fail(ErrorCode::Unsupported, "D32FloatS8Uint images need the WebGPU depth32float-stencil8 feature");
-    if (isCompressed(format) && !device.compressionBc)
+    if (isCompressed(format) && !device.features.blockCompression)
         return fail(ErrorCode::Unsupported, "the WebGPU device has no texture-compression-bc");
     if (isCompressed(format) && (desc.width % 4 != 0 || desc.height % 4 != 0))
         return fail(ErrorCode::Unsupported, "WebGPU block-compressed images need a width and a height that are multiples of 4");

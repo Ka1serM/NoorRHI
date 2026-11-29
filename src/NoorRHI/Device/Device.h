@@ -39,6 +39,8 @@ struct DeviceFeatures {
     bool hardwareRayTracing = false;
     bool subgroups = false;
     bool shaderFloat16 = false;
+    //! Images in the formats Bc1Unorm to Bc7Srgb.
+    bool blockCompression = false;
     std::uint32_t minSubgroupSize = 0;
     std::vector<CooperativeMatrixShape> cooperativeMatrixShapes;
 };

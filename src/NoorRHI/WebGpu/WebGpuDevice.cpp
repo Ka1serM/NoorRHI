@@ -533,7 +533,7 @@ std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config
     device.GetLimits(&limits);
     timestamps = device.HasFeature(wgpu::FeatureName::TimestampQuery);
     float32Filterable = device.HasFeature(wgpu::FeatureName::Float32Filterable);
-    compressionBc = device.HasFeature(wgpu::FeatureName::TextureCompressionBC);
+    features.blockCompression = device.HasFeature(wgpu::FeatureName::TextureCompressionBC);
     componentSwizzle = device.HasFeature(wgpu::FeatureName::TextureComponentSwizzle);
     formatsTier1 = device.HasFeature(wgpu::FeatureName::TextureFormatsTier1);
     depthStencil = device.HasFeature(wgpu::FeatureName::Depth32FloatStencil8);

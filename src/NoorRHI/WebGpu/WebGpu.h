@@ -167,7 +167,6 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     bool presentation = false;
     bool timestamps = false;
     bool float32Filterable = false;
-    bool compressionBc = false;
     bool componentSwizzle = false;
     bool formatsTier1 = false;
     bool depthStencil = false;
