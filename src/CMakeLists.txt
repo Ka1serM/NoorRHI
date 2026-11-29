@@ -19,7 +19,7 @@ target_precompile_headers(NoorRHI PRIVATE <algorithm> <expected> <memory> <optio
 
 if(NOORRHI_BACKEND STREQUAL "Vulkan")
     #! SpirvModule.h is public, so its SPIR-V headers are too.
-    target_link_libraries(NoorRHI PUBLIC SPIRV-Headers)
+    target_link_libraries(NoorRHI PUBLIC NoorRHISpirvHeaders)
     target_compile_definitions(NoorRHI PRIVATE SPV_ENABLE_UTILITY_CODE)
     target_compile_definitions(NoorRHI PUBLIC VULKAN_HPP_DISPATCH_LOADER_DYNAMIC=1 VULKAN_HPP_NO_EXCEPTIONS
                                               VULKAN_HPP_ASSERT_ON_RESULT=static_cast<void>)

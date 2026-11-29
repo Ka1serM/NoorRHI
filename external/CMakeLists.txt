@@ -3,15 +3,12 @@ include(FetchContent)
 if(NOORRHI_BACKEND STREQUAL "Vulkan")
     #! The backend loads libvulkan at run time, so only the headers are needed.
     find_package(VulkanHeaders 1.4 CONFIG REQUIRED GLOBAL HINTS "$ENV{VULKAN_SDK}")
-    if(NOT TARGET SPIRV-Headers)
-        FetchContent_Declare(spirv_headers
-            URL https://github.com/KhronosGroup/SPIRV-Headers/archive/6efe5ae6b7c6ad29da3f2cc3f164b9c3d72b78b1.tar.gz
-            URL_HASH SHA256=d035de73b4085301bf921dc66997ce993fbf7c0d78f3308e67b6be2513a8b88c
-            SYSTEM EXCLUDE_FROM_ALL)
-        set(SPIRV_HEADERS_SKIP_EXAMPLES ON CACHE BOOL "" FORCE)
-        set(SPIRV_HEADERS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
-        FetchContent_MakeAvailable(spirv_headers)
-    endif()
+    #! The headers get a target of NoorRHI's own, so a project that adds SPIRV-Headers before or after NoorRHI does not clash with it.
+    FetchContent_Populate(noorrhi_spirv_headers
+        URL https://github.com/KhronosGroup/SPIRV-Headers/archive/6efe5ae6b7c6ad29da3f2cc3f164b9c3d72b78b1.tar.gz
+        URL_HASH SHA256=d035de73b4085301bf921dc66997ce993fbf7c0d78f3308e67b6be2513a8b88c)
+    add_library(NoorRHISpirvHeaders INTERFACE)
+    target_include_directories(NoorRHISpirvHeaders SYSTEM INTERFACE "${noorrhi_spirv_headers_SOURCE_DIR}/include")
     return()
 endif()
 
