@@ -100,9 +100,9 @@ bool VulkanCommandList::bind(const vk::PipelineBindPoint point, const vk::Pipeli
         state.groups = {};
     }
     for (std::uint32_t index = 0; index < maxBindGroups; ++index) {
-        if (!layouts[index] || state.groups[index] == groups[index].get())
+        if (!layouts[index] || state.groups[index] == groups[index])
             continue;
-        state.groups[index] = groups[index].get();
+        state.groups[index] = groups[index];
         pool.commands.bindDescriptorSets(point, layout, index, static_cast<const VulkanBindGroup&>(*groups[index]).set, {});
     }
     if (state.pipeline != pipeline) {

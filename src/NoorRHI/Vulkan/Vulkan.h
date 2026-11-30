@@ -426,7 +426,7 @@ struct VulkanCommandList final : CommandList {
     struct BoundState {
         vk::Pipeline pipeline;
         vk::PipelineLayout layout;
-        std::array<const BindGroup*, maxBindGroups> groups{};
+        std::array<std::shared_ptr<const BindGroup>, maxBindGroups> groups{};
     };
     std::array<BoundState, 3> bound{};
     vk::DeviceAddress boundRoot = ~vk::DeviceAddress{0};
