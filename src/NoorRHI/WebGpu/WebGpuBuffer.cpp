@@ -10,7 +10,7 @@ std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device
                                                          const BufferMemory memory) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<WebGpuDevice&>(*Backend::Access::get(device));
     std::expected<std::uint64_t, Error> offset = owner.allocate(memory, alignUp(bytes, 4), std::max(alignment, argumentAlignment));
     if (!offset)
         return std::unexpected(std::move(offset.error()));

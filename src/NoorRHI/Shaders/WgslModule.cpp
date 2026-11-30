@@ -425,6 +425,42 @@ std::vector<std::uint32_t> WgslModule::listBindings(const std::uint32_t group) c
     return bindings;
 }
 
+std::vector<std::uint32_t> WgslModule::listBindings(const std::uint32_t group, const std::string_view entryPoint) const {
+    const std::vector<Item> items = parseItems(text);
+    std::unordered_map<std::string_view, const Item*> named;
+    for (const Item& item : items)
+        named.emplace(item.name, &item);
+    const auto entry = named.find(entryPoint);
+    if (entry == named.end())
+        return {};
+    const std::string suffix = std::format(") @group({})", group);
+    std::vector<std::uint32_t> bindings;
+    std::set<std::string_view> visited{entryPoint};
+    std::vector<const Item*> pending{entry->second};
+    while (!pending.empty()) {
+        const Item* item = pending.back();
+        pending.pop_back();
+        if (item->kind == ItemKind::Binding && item->key.substr(item->key.find(')')).starts_with(suffix)) {
+            std::uint32_t binding = 0;
+            const std::string_view number = item->key.substr(9);
+            std::from_chars(number.data(), number.data() + number.size(), binding);
+            bindings.push_back(binding);
+        }
+        for (std::size_t index = 0; index < item->text.size();) {
+            if (!isIdentifierStart(item->text[index])) {
+                index += isIdentifierPart(item->text[index]) ? identifierAt(item->text, index).size() : 1;
+                continue;
+            }
+            const std::string_view word = identifierAt(item->text, index);
+            index += word.size();
+            if (const auto found = named.find(word); found != named.end() && visited.insert(word).second)
+                pending.push_back(found->second);
+        }
+    }
+    std::ranges::sort(bindings);
+    return bindings;
+}
+
 WgslModule::Declaration WgslModule::findDeclaration(const std::uint32_t group, const std::uint32_t binding) const {
     const std::string prefix = std::format("@binding({}) @group({}) var ", binding, group);
     const std::string_view source = text;

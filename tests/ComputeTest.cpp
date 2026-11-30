@@ -222,7 +222,7 @@ TEST_CASE("compute writes storage images and samples images through handles") {
     Image source;
     Sampler sampler;
     REQUIRE_OK(target.open(*device, {.width = size, .height = size, .usage = ImageUsage::Storage}));
-    REQUIRE_OK(source.open(*device, {.width = 1, .height = 1}));
+    REQUIRE_OK(source.open(*device, {.width = 1, .height = 1, .usage = ImageUsage::Bindless}));
     REQUIRE_OK(Test::uploadTexels(source, std::array<std::uint32_t, 1>{0xff800000u}));
     REQUIRE_OK(sampler.open(*device, {.filter = Filter::Nearest}));
     ComputePipeline pipeline;

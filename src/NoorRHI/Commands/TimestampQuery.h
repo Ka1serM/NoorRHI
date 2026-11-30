@@ -9,6 +9,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct TimestampQuery;
 }
 
@@ -17,10 +18,10 @@ public:
     [[nodiscard]] std::expected<void, Error> open(Device& device);
 
     double getMilliseconds() const;
-    Backend::TimestampQuery* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::shared_ptr<Backend::TimestampQuery> backend;
 };
 

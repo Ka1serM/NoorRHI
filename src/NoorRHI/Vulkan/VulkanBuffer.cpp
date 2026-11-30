@@ -6,7 +6,7 @@ namespace NoorRHI::Backend {
 std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device, const std::size_t bytes, const std::size_t alignment, BufferMemory) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<VulkanDevice&>(*Backend::Access::get(device));
     std::expected<Allocation, Error> memory = owner.allocate(bytes, MemoryKind::Device, std::max(alignment, argumentAlignment));
     if (!memory)
         return std::unexpected(std::move(memory.error()));
@@ -54,7 +54,7 @@ std::expected<void, Error> VulkanBuffer::download(const std::span<std::byte> des
 std::expected<std::shared_ptr<Readback>, Error> openReadback(NoorRHI::Device& device, const std::size_t bytes) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<VulkanDevice&>(*Backend::Access::get(device));
     std::expected<Allocation, Error> memory = owner.allocate(bytes, MemoryKind::Readback);
     if (!memory)
         return std::unexpected(std::move(memory.error()));

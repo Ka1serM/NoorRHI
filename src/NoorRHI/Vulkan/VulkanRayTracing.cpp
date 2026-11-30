@@ -209,7 +209,7 @@ vk::AccelerationStructureGeometryKHR getInstanceGeometry(const vk::DeviceAddress
 }
 
 Backend::VulkanDevice& getVulkanDevice(Device& device) {
-    return static_cast<Backend::VulkanDevice&>(*device.getBackend());
+    return static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
 }
 
 std::span<const std::byte> getRecordBytes(const std::span<const InstanceRecord> records) {

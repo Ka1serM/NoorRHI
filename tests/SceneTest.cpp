@@ -46,7 +46,7 @@ std::expected<void, Error> openScene(Device& device, SceneResources& scene) {
         Image& texture = scene.textures.emplace_back();
         const std::uint32_t width = 1 + material % 8;
         const std::uint32_t height = 1 + material / 8;
-        if (std::expected<void, Error> opened = texture.open(device, {.width = width, .height = height, .usage = ImageUsage::Sampled}); !opened)
+        if (std::expected<void, Error> opened = texture.open(device, {.width = width, .height = height, .usage = ImageUsage::Bindless}); !opened)
             return opened;
         const std::vector<std::uint32_t> texels(std::size_t{width} * height, getMaterialColor(material));
         if (std::expected<void, Error> uploaded = Test::uploadTexels(texture, texels); !uploaded)

@@ -45,7 +45,8 @@ std::expected<void, Error> checkSupport(const Backend::WebGpuDevice& device, con
         return fail(ErrorCode::Unsupported, "WebGPU images cannot export memory");
     if (format == ImageFormat::L8Srgb)
         return fail(ErrorCode::Unsupported, "WebGPU has no single-channel sRGB format for L8Srgb");
-    if (format == ImageFormat::L8Unorm && hasUsage(desc.usage, ImageUsage::Sampled) && !device.componentSwizzle)
+    const bool read = hasUsage(desc.usage, ImageUsage::Sampled) || hasUsage(desc.usage, ImageUsage::Bindless);
+    if (format == ImageFormat::L8Unorm && read && !device.componentSwizzle)
         return fail(ErrorCode::Unsupported, "a sampled L8Unorm image needs the WebGPU texture-component-swizzle feature");
     if (format == ImageFormat::D32FloatS8Uint && !device.depthStencil)
         return fail(ErrorCode::Unsupported, "D32FloatS8Uint images need the WebGPU depth32float-stencil8 feature");
@@ -62,6 +63,8 @@ std::expected<void, Error> checkSupport(const Backend::WebGpuDevice& device, con
         return fail(ErrorCode::Unsupported, "WebGPU storage images need the texture-formats-tier2 feature and 7 storage textures per shader stage");
     if (hasUsage(desc.usage, ImageUsage::Storage) && !getStorageBinding(format))
         return fail(ErrorCode::Unsupported, "WebGPU storage images use Rgba8Unorm, Rgba16Float, R32Float, R32Uint, Rgba32Float, R16Float or R8Unorm");
+    if (hasUsage(desc.usage, ImageUsage::Storage) && hasUsage(desc.usage, ImageUsage::Sampled))
+        return fail(ErrorCode::Unsupported, "a WebGPU storage image is read through its handle, so it takes Bindless usage and not Sampled usage");
     return {};
 }
 
@@ -92,7 +95,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     const bool depth = hasUsage(desc.usage, ImageUsage::DepthAttachment);
     if (std::expected<void, Error> checked = Backend::checkImageDesc(desc); !checked)
         return checked;
-    auto& owner = static_cast<Backend::WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::WebGpuDevice&>(*Backend::Access::get(device));
     if (std::expected<void, Error> supported = checkSupport(owner, desc); !supported)
         return supported;
     const std::uint32_t limit = owner.limits.maxTextureDimension2D;
@@ -110,6 +113,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
 
     const bool storage = hasUsage(desc.usage, ImageUsage::Storage);
     const bool sampled = hasUsage(desc.usage, ImageUsage::Sampled);
+    const bool bindless = hasUsage(desc.usage, ImageUsage::Bindless);
     const bool attachment = hasUsage(desc.usage, ImageUsage::ColorAttachment) || depth;
     if (storage) {
         std::expected<std::uint32_t, Error> layer = owner.allocateStorageLayer(*getStorageBinding(desc.format), desc.width, desc.height);
@@ -118,10 +122,11 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
         result->storageBinding = *getStorageBinding(desc.format);
         result->storageLayer = *layer;
     }
-    if (!storage && (attachment || !sampled)) {
+    if (!storage && (attachment || sampled || !bindless)) {
         wgpu::TextureUsage usage =
             desc.samples > 1 ? wgpu::TextureUsage::None : wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst;
-        if (attachment)
+        //! Scaled copies and generated mip levels render into the image.
+        if (attachment || (desc.samples == 1 && owner.isRenderable(desc.format)))
             usage |= wgpu::TextureUsage::RenderAttachment;
         const wgpu::TextureDescriptor descriptor{.label = wgpu::StringView(desc.name.data(), desc.name.size()),
                                                  .usage = usage,
@@ -136,7 +141,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
         if (std::expected<void, Error> created = owner.popErrorScope("creating a WebGPU image"); !created)
             return created;
     }
-    if (sampled) {
+    if (bindless) {
         std::expected<Backend::SampledSlot, Error> slot = owner.allocateSampled(desc.format, desc.width, desc.height, desc.mipLevels, attachment);
         if (!slot)
             return std::unexpected(std::move(slot.error()));
@@ -164,11 +169,10 @@ namespace Backend {
 std::expected<void, Error> WebGpuImage::upload(const std::span<const std::byte> levels, const std::uint32_t levelCount) {
     const FormatInfo info = getFormatInfo(format);
     std::lock_guard lock(device->mutex);
-    std::vector<TextureRegion> regions{device->getPrimary(*this)};
+    std::vector<std::pair<TextureRegion, std::uint32_t>> regions{{device->getPrimary(*this), getPrimaryLevels()}};
     if (isShadowed())
-        regions.push_back(device->getSampled(*this));
-    const std::uint32_t available = sampled.binding != 0 ? sampled.levels : mipLevels;
-    for (const TextureRegion& region : regions) {
+        regions.emplace_back(device->getSampled(*this), sampled.levels);
+    for (const auto& [region, available] : regions) {
         std::size_t offset = 0;
         for (std::uint32_t level = 0; level < std::min(levelCount, available); ++level) {
             const std::uint32_t levelWidth = std::max(width >> level, 1u);
@@ -183,10 +187,10 @@ std::expected<void, Error> WebGpuImage::upload(const std::span<const std::byte> 
             device->queue.WriteTexture(&destination, levels.data() + offset, bytes, &layout, &extent);
             offset += bytes;
         }
+        if (levelCount < available)
+            if (std::expected<void, Error> generated = generateLevels(region, levelCount, available); !generated)
+                return generated;
     }
-    if (levelCount < available)
-        if (std::expected<void, Error> generated = generateLevels(regions.front(), levelCount, available); !generated)
-            return generated;
     return device->takeError();
 }
 

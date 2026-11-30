@@ -7,7 +7,7 @@ namespace NoorRHI {
 std::expected<void, Error> TimestampQuery::open(Device& device) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::WebGpuDevice&>(*Backend::Access::get(device));
     auto result = std::make_shared<Backend::WebGpuTimestampQuery>();
     result->device = owner.shared_from_this();
     if (owner.timestamps) {

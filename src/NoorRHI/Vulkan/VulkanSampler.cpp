@@ -38,7 +38,7 @@ VulkanSampler::~VulkanSampler() {
 std::expected<void, Error> Sampler::open(Device& device, const SamplerDesc& desc) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
     const vk::Filter filter = desc.filter == Filter::Linear ? vk::Filter::eLinear : vk::Filter::eNearest;
     const vk::SamplerMipmapMode mipmap = desc.filter == Filter::Linear ? vk::SamplerMipmapMode::eLinear : vk::SamplerMipmapMode::eNearest;
     vk::SamplerCreateInfo info({}, filter, filter, mipmap, getAddressMode(desc.addressU), getAddressMode(desc.addressV), getAddressMode(desc.addressW));

@@ -419,6 +419,18 @@ void WebGpuDevice::refreshShadows(const wgpu::CommandEncoder& encoder, const Bin
     }
 }
 
+wgpu::TextureView WebGpuImage::createGroupView() const {
+    wgpu::TextureComponentSwizzleDescriptor swizzle;
+    swizzle.swizzle = {.r = wgpu::ComponentSwizzle::R, .g = wgpu::ComponentSwizzle::R, .b = wgpu::ComponentSwizzle::R, .a = wgpu::ComponentSwizzle::One};
+    const wgpu::TextureViewDescriptor descriptor{.nextInChain = format == ImageFormat::L8Unorm ? &swizzle : nullptr,
+                                                 .format = nativeFormat,
+                                                 .dimension = wgpu::TextureViewDimension::e2D,
+                                                 .mipLevelCount = mipLevels,
+                                                 .arrayLayerCount = 1,
+                                                 .aspect = getFormatInfo(format).depth ? wgpu::TextureAspect::DepthOnly : wgpu::TextureAspect::All};
+    return texture.CreateView(&descriptor);
+}
+
 wgpu::TextureView WebGpuImage::createView(const TextureRegion& region) const {
     const wgpu::TextureViewDescriptor descriptor{.format = nativeFormat,
                                                  .dimension = wgpu::TextureViewDimension::e2D,

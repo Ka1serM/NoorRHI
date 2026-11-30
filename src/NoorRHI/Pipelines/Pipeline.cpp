@@ -1,5 +1,7 @@
 #include "NoorRHI/Pipelines/Pipeline.h"
 
+#include <algorithm>
+
 #include "NoorRHI/Core/Backend.h"
 
 namespace NoorRHI::Backend {
@@ -35,6 +37,18 @@ std::expected<void, Error> checkGraphicsPipelineDesc(const GraphicsPipelineDesc&
     if (color.integer && desc.state.blend != BlendMode::Opaque)
         return fail(ErrorCode::InvalidArgument, "integer color formats cannot blend");
     return {};
+}
+
+std::expected<std::array<std::span<const BindingKind>, maxBindGroups>, Error> getGroupKinds(const GraphicsPipelineDesc& desc) {
+    std::array<std::span<const BindingKind>, maxBindGroups> kinds = desc.vertex.groups;
+    for (std::size_t index = 0; index < kinds.size(); ++index) {
+        const std::span<const BindingKind> fragment = desc.fragment.groups[index];
+        if (!kinds[index].empty() && !fragment.empty() && !std::ranges::equal(kinds[index], fragment))
+            return fail(ErrorCode::InvalidArgument, "the vertex and the fragment shader declare different bind groups");
+        if (kinds[index].empty())
+            kinds[index] = fragment;
+    }
+    return kinds;
 }
 
 void setTarget(GraphicsPipeline& pipeline, const GraphicsPipelineDesc& desc) {
@@ -118,6 +132,13 @@ std::expected<void, Error> GraphicsPipeline::wait() const {
 
 std::expected<void, Error> prepareShader(Device& device, const Shader& shader) {
     return Backend::prepareShader(device, shader);
+}
+
+std::expected<std::vector<std::byte>, Error> replaceFunctions(const Shader& shader, const std::span<const std::string_view> names,
+                                                              const std::span<const std::byte> donor) {
+    if (!shader || donor.empty())
+        return fail(ErrorCode::InvalidArgument, "replaceFunctions needs shader code and donor code");
+    return Backend::replaceModuleFunctions(shader, names, donor);
 }
 
 }

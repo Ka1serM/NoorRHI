@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <vector>
 
 #include "NoorRHI/Commands/CommandList.h"
+#include "NoorRHI/Core/Bindings.h"
 #include "NoorRHI/Core/Error.h"
 #include "NoorRHI/Core/Format.h"
 #include "NoorRHI/Core/Types.h"
@@ -20,6 +22,17 @@
 #include "NoorRHI/Present/Swapchain.h"
 
 namespace NoorRHI::Backend {
+
+struct Access {
+    template <class T>
+    static auto* get(const T& object) {
+        return object.backend.get();
+    }
+    template <class T>
+    static auto share(const T& object) {
+        return object.backend;
+    }
+};
 
 struct SoftwareBuildKernels;
 
@@ -68,6 +81,23 @@ struct Readback {
     std::size_t size = 0;
 };
 
+//! The device keeps one layout for each list of binding kinds, so equal layouts are one object.
+struct BindLayout {
+    virtual ~BindLayout() = default;
+
+    std::vector<BindingKind> kinds;
+};
+
+using BindLayouts = std::array<std::shared_ptr<const BindLayout>, maxBindGroups>;
+
+struct BindGroup {
+    virtual ~BindGroup() = default;
+
+    std::shared_ptr<const BindLayout> layout;
+};
+
+std::expected<std::shared_ptr<BindGroup>, Error> openBindGroup(NoorRHI::Device& device, std::span<const Binding> bindings);
+
 struct Compilation {
     virtual ~Compilation() = default;
 
@@ -79,12 +109,14 @@ struct Compilation {
 
 struct ComputePipeline : Compilation {
     DispatchSize threadGroupSize;
+    BindLayouts layouts;
 };
 
 struct GraphicsPipeline : Compilation {
     ImageFormat colorFormat = ImageFormat::Undefined;
     ImageFormat depthFormat = ImageFormat::Undefined;
     std::uint32_t samples = 1;
+    BindLayouts layouts;
 };
 
 struct RenderInfo {
@@ -99,10 +131,14 @@ struct RenderInfo {
 std::expected<void, Error> checkImageDesc(const ImageDesc& desc);
 std::expected<void, Error> checkShader(const Shader& shader, ShaderStage stage);
 std::expected<void, Error> checkGraphicsPipelineDesc(const GraphicsPipelineDesc& desc);
+//! The group layouts of the vertex and the fragment shader, which must agree where both declare a group.
+std::expected<std::array<std::span<const BindingKind>, maxBindGroups>, Error> getGroupKinds(const GraphicsPipelineDesc& desc);
 void setTarget(GraphicsPipeline& pipeline, const GraphicsPipelineDesc& desc);
 std::expected<std::shared_ptr<ComputePipeline>, Error> openComputePipeline(NoorRHI::Device& device, const Shader& shader, bool background);
 std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(NoorRHI::Device& device, const GraphicsPipelineDesc& desc, bool background);
 std::expected<void, Error> prepareShader(NoorRHI::Device& device, const Shader& shader);
+std::expected<std::vector<std::byte>, Error> replaceModuleFunctions(const Shader& shader, std::span<const std::string_view> names,
+                                                                   std::span<const std::byte> donor);
 
 struct TimestampQuery {
     virtual ~TimestampQuery() = default;
@@ -184,6 +220,7 @@ struct CommandList {
     virtual void endRender(const RenderEnd& end) = 0;
     virtual void setScissor(const Rect& rect) = 0;
     virtual void setStencilReference(std::uint32_t reference) = 0;
+    virtual void bindGroup(std::uint32_t index) = 0;
     virtual void draw(const GraphicsPipeline& pipeline, std::uint32_t vertexCount, std::uint32_t instanceCount, std::span<const std::byte> arguments) = 0;
     virtual void drawIndexed(const GraphicsPipeline& pipeline, std::uint64_t indices, std::uint32_t indexCount, std::uint32_t instanceCount,
                              std::span<const std::byte> arguments) = 0;
@@ -204,12 +241,19 @@ struct CommandList {
             error = Error{code, std::string(message)};
         return false;
     }
+    bool checkGroups(const BindLayouts& layouts) {
+        for (std::size_t index = 0; index < layouts.size(); ++index)
+            if (layouts[index] && (!groups[index] || groups[index]->layout != layouts[index]))
+                return check(false, ErrorCode::InvalidArgument, "the pipeline needs a bind group of its layout at each index that its shaders declare");
+        return true;
+    }
 
     Queue queue = Queue::Graphics;
     std::optional<Error> error;
     bool rendering = false;
     bool concurrent = false;
     RenderInfo render;
+    std::array<std::shared_ptr<const BindGroup>, maxBindGroups> groups;
 };
 
 struct AcquiredImage {

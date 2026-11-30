@@ -14,6 +14,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct AccelerationStructure;
 struct RayTracingLibrary;
 struct RayTracingPipeline;
@@ -64,10 +65,10 @@ public:
 
     std::uint64_t getAddress() const { return address; }
     AccelerationStructureHandle getHandle() const { return AccelerationStructureHandle(address); }
-    Backend::AccelerationStructure* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::expected<void, Error> adopt(std::expected<std::shared_ptr<Backend::AccelerationStructure>, Error> built);
 
     std::shared_ptr<Backend::AccelerationStructure> backend;
@@ -98,10 +99,10 @@ public:
     bool isReady() const;
     [[nodiscard]] std::expected<void, Error> wait() const;
 
-    Backend::RayTracingLibrary* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     friend class RayTracingPipeline;
 
     [[nodiscard]] std::expected<void, Error> openAsync(Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface,
@@ -119,10 +120,10 @@ public:
     bool isReady() const;
     [[nodiscard]] std::expected<void, Error> wait() const;
 
-    const Backend::RayTracingPipeline* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     [[nodiscard]] std::expected<void, Error> openAsync(Device& device, std::span<const RayTracingLibrary> libraries, std::span<const std::uint32_t> hitGroups,
                                                        bool background);
 

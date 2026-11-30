@@ -11,8 +11,10 @@
 
 namespace NoorRHI {
 
+class CommandList;
 class Device;
 namespace Backend {
+struct Access;
 struct Readback;
 std::expected<std::shared_ptr<Readback>, Error> openReadback(NoorRHI::Device& device, std::size_t bytes);
 bool isReadbackReady(Readback& readback);
@@ -48,10 +50,11 @@ public:
     }
 
     std::size_t getSize() const { return count; }
-    Backend::Readback* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
+    friend class CommandList;
     std::shared_ptr<Backend::Readback> backend;
     std::size_t count = 0;
 };

@@ -13,6 +13,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct Swapchain;
 }
 
@@ -98,6 +99,7 @@ public:
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::expected<Frame, Error> acquire(bool block);
 
     std::shared_ptr<Backend::Swapchain> backend;

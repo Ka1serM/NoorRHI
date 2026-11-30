@@ -13,6 +13,7 @@
 #include "NoorRHI/Core/Types.h"
 #include "NoorRHI/Pipelines/Pipeline.h"
 #include "NoorRHI/Pipelines/RayTracing.h"
+#include "NoorRHI/Resources/BindGroup.h"
 #include "NoorRHI/Resources/Buffer.h"
 #include "NoorRHI/Resources/Image.h"
 #include "NoorRHI/Resources/Readback.h"
@@ -21,6 +22,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct CommandList;
 }
 
@@ -73,6 +75,8 @@ public:
     void endRender(const RenderEnd& end = {});
     void setScissor(std::optional<Rect> rect);
     void setStencilReference(std::uint32_t reference);
+    //! The group stays bound for the next draws and dispatches of the list; a shader reads its index-th ParameterBlock from it.
+    void setBindGroup(std::uint32_t index, const BindGroup& group);
     template <GpuArguments Arguments = NoArguments>
     void draw(const GraphicsPipeline& pipeline, const std::uint32_t vertexCount, const std::uint32_t instanceCount = 1, const Arguments& arguments = {}) {
         drawBytes(pipeline, vertexCount, instanceCount, toBytes(arguments));
@@ -124,7 +128,7 @@ public:
     void download(const Buffer<T>& buffer, Readback<T>& readback, const std::size_t offset = 0) {
         if (!buffer || !readback || offset > buffer.getSize() || readback.getSize() > buffer.getSize() - offset)
             return setError(ErrorCode::InvalidArgument, "the download needs an open buffer and readback, and the range must be inside the buffer");
-        downloadBytes(buffer.getPtr().getAddress() + offset * sizeof(T), *readback.getBackend(), readback.getSize() * sizeof(T));
+        downloadBytes(buffer.getPtr().getAddress() + offset * sizeof(T), *readback.backend, readback.getSize() * sizeof(T));
     }
 
     void beginTimestamp(const TimestampQuery& query);
@@ -134,9 +138,9 @@ public:
 
     Queue getQueue() const;
     const std::optional<Error>& getError() const;
-    Backend::CommandList* getBackend() const { return backend.get(); }
 
 private:
+    friend struct Backend::Access;
     template <GpuArguments Arguments>
     static std::span<const std::byte> toBytes(const Arguments& arguments) {
         if constexpr (std::is_empty_v<Arguments>)

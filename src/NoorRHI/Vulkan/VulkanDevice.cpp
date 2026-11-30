@@ -69,7 +69,7 @@ Capabilities probe(const vk::PhysicalDevice candidate) {
                              && features12.runtimeDescriptorArray && features12.descriptorBindingPartiallyBound
                              && features12.descriptorBindingUpdateUnusedWhilePending && features12.descriptorBindingSampledImageUpdateAfterBind
                              && features12.descriptorBindingStorageImageUpdateAfterBind && features12.shaderSampledImageArrayNonUniformIndexing
-                             && features12.shaderStorageImageArrayNonUniformIndexing && features12.scalarBlockLayout && base.shaderInt64
+                             && features12.shaderStorageImageArrayNonUniformIndexing && features12.scalarBlockLayout && base.shaderInt64 && base.shaderStorageImageReadWithoutFormat && base.shaderStorageImageWriteWithoutFormat
                              && features11.shaderDrawParameters && base.fragmentStoresAndAtomics && base.multiDrawIndirect && base.drawIndirectFirstInstance
                              && features12.drawIndirectCount && hasExtension(extensions, VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME)
                              && chain.get<vk::PhysicalDeviceShaderAtomicFloatFeaturesEXT>().shaderBufferFloat32AtomicAdd;
@@ -455,7 +455,6 @@ std::expected<void, Error> VulkanDevice::selectPhysicalDevice(const vk::SurfaceK
     stencilFormat = *stencil;
     features.hardwareRayTracing = chosen.rayTracing && allowHardwareRayTracing;
     const vk::PhysicalDeviceProperties properties = physicalDevice.getProperties();
-    info.api = GraphicsApi::Vulkan;
     info.name = properties.deviceName.data();
     const vk::PhysicalDeviceMemoryProperties memory = physicalDevice.getMemoryProperties();
     for (std::uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap)
@@ -530,6 +529,8 @@ std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config
     vk::PhysicalDeviceFeatures2 base;
     base.features.shaderInt64 = vk::True;
     base.features.fragmentStoresAndAtomics = vk::True;
+    base.features.shaderStorageImageReadWithoutFormat = vk::True;
+    base.features.shaderStorageImageWriteWithoutFormat = vk::True;
     base.features.multiDrawIndirect = vk::True;
     base.features.drawIndirectFirstInstance = vk::True;
     base.features.shaderInt16 = supported.get<vk::PhysicalDeviceFeatures2>().features.shaderInt16;
@@ -664,9 +665,11 @@ std::expected<void, Error> VulkanDevice::createQueues() {
 std::expected<void, Error> VulkanDevice::createBindlessSet() {
     const vk::PhysicalDeviceVulkan12Properties limits =
         physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan12Properties>().get<vk::PhysicalDeviceVulkan12Properties>();
-    const std::uint32_t resourceLimit = limits.maxPerStageUpdateAfterBindResources;
-    samplerSlots.capacity = std::min({limits.maxDescriptorSetUpdateAfterBindSamplers, limits.maxPerStageDescriptorUpdateAfterBindSamplers, 4096u});
-    textureSlots.capacity = std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages, limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
+    //! The bind groups of a pipeline keep room for their samplers and textures next to the heap.
+    constexpr std::uint32_t groupSlots = maxBindGroups * maxGroupBindings;
+    const std::uint32_t resourceLimit = limits.maxPerStageUpdateAfterBindResources - groupSlots;
+    samplerSlots.capacity = std::min({limits.maxDescriptorSetUpdateAfterBindSamplers - groupSlots, limits.maxPerStageDescriptorUpdateAfterBindSamplers - groupSlots, 4096u});
+    textureSlots.capacity = std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages - groupSlots, limits.maxPerStageDescriptorUpdateAfterBindSampledImages - groupSlots,
                                       limits.maxDescriptorSetUpdateAfterBindStorageImages, limits.maxPerStageDescriptorUpdateAfterBindStorageImages,
                                       (resourceLimit - samplerSlots.capacity) / 2, 1u << 20});
 
@@ -704,13 +707,71 @@ std::expected<void, Error> VulkanDevice::createBindlessSet() {
         return std::unexpected(std::move(sets.error()));
     descriptorSet = sets->front();
 
-    const vk::PushConstantRange rootRange(stages, 0, sizeof(vk::DeviceAddress));
-    std::expected<vk::UniquePipelineLayout, Error> pipeline =
-        checkVulkan(device->createPipelineLayoutUnique({{}, setLayout, rootRange}), "vkCreatePipelineLayout");
+    std::expected<vk::UniqueDescriptorSetLayout, Error> empty = checkVulkan(device->createDescriptorSetLayoutUnique({}), "vkCreateDescriptorSetLayout");
+    if (!empty)
+        return std::unexpected(std::move(empty.error()));
+    emptyLayout = std::move(*empty);
+    std::expected<vk::PipelineLayout, Error> pipeline = getPipelineLayout({});
     if (!pipeline)
         return std::unexpected(std::move(pipeline.error()));
-    pipelineLayout = std::move(*pipeline);
     return {};
+}
+
+std::expected<std::shared_ptr<const BindLayout>, Error> VulkanDevice::getBindLayout(const std::span<const BindingKind> kinds) {
+    std::vector<BindingKind> key(kinds.begin(), kinds.end());
+    std::lock_guard lock(layoutMutex);
+    if (const auto found = bindLayouts.find(key); found != bindLayouts.end())
+        return found->second;
+    std::vector<vk::DescriptorSetLayoutBinding> bindings;
+    bindings.reserve(kinds.size());
+    for (const BindingKind kind : kinds)
+        bindings.emplace_back(static_cast<std::uint32_t>(bindings.size()),
+                              kind == BindingKind::Sampler ? vk::DescriptorType::eSampler : vk::DescriptorType::eSampledImage, 1,
+                              vk::ShaderStageFlagBits::eAll);
+    std::expected<vk::UniqueDescriptorSetLayout, Error> created =
+        checkVulkan(device->createDescriptorSetLayoutUnique({{}, bindings}), "vkCreateDescriptorSetLayout");
+    if (!created)
+        return std::unexpected(std::move(created.error()));
+    auto layout = std::make_shared<VulkanBindLayout>();
+    layout->kinds = key;
+    layout->layout = std::move(*created);
+    return bindLayouts.emplace(std::move(key), std::move(layout)).first->second;
+}
+
+std::expected<BindLayouts, Error> VulkanDevice::getBindLayouts(const std::array<std::span<const BindingKind>, maxBindGroups>& kinds) {
+    BindLayouts layouts;
+    for (std::size_t index = 0; index < kinds.size(); ++index) {
+        if (kinds[index].empty())
+            continue;
+        std::expected<std::shared_ptr<const BindLayout>, Error> layout = getBindLayout(kinds[index]);
+        if (!layout)
+            return std::unexpected(std::move(layout.error()));
+        layouts[index] = std::move(*layout);
+    }
+    return layouts;
+}
+
+std::expected<vk::PipelineLayout, Error> VulkanDevice::getPipelineLayout(const BindLayouts& layouts) {
+    const std::array key{layouts[0].get(), layouts[1].get()};
+    std::lock_guard lock(layoutMutex);
+    if (!key[0] && !key[1] && pipelineLayout)
+        return *pipelineLayout;
+    if (const auto found = pipelineLayouts.find(key); found != pipelineLayouts.end())
+        return *found->second;
+    std::array<vk::DescriptorSetLayout, bindlessSet + 1> sets{};
+    for (std::size_t index = 0; index < layouts.size(); ++index)
+        sets[index] = layouts[index] ? *static_cast<const VulkanBindLayout&>(*layouts[index]).layout : *emptyLayout;
+    sets[bindlessSet] = *descriptorLayout;
+    const vk::PushConstantRange rootRange(vk::ShaderStageFlagBits::eAll, 0, sizeof(vk::DeviceAddress));
+    std::expected<vk::UniquePipelineLayout, Error> created = checkVulkan(device->createPipelineLayoutUnique({{}, sets, rootRange}), "vkCreatePipelineLayout");
+    if (!created)
+        return std::unexpected(std::move(created.error()));
+    const vk::PipelineLayout layout = created->get();
+    if (!layouts[0] && !layouts[1])
+        pipelineLayout = std::move(*created);
+    else
+        pipelineLayouts.emplace(key, std::move(*created));
+    return layout;
 }
 
 void VulkanDevice::retire(std::function<void()> release) {
@@ -976,6 +1037,11 @@ void VulkanDevice::releaseSlot(SlotAllocator& slots, const std::uint32_t slot) {
 }
 
 namespace NoorRHI {
+
+void requestDevice(const DeviceNeeds&, std::function<void(std::expected<void, Error>)> ready) {
+    const std::function<void(std::expected<void, Error>)> done = std::move(ready);
+    done({});
+}
 
 std::expected<void, Error> Device::open(const DeviceConfig& config) {
     auto opened = std::make_shared<Backend::VulkanDevice>();

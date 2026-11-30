@@ -35,7 +35,7 @@ Benchmark::Result openMaterials(Device& device, Materials& materials) {
     materials.textures.resize(materialCount);
     for (std::uint32_t material = 0; material < materialCount; ++material) {
         Image& texture = materials.textures[material];
-        TRY(texture.open(device, {.width = 64, .height = 64, .usage = ImageUsage::Sampled}));
+        TRY(texture.open(device, {.width = 64, .height = 64, .usage = ImageUsage::Bindless}));
         const std::vector<std::uint32_t> texels(64 * 64, 0xff000000u | material * 0x030507u);
         TRY(texture.upload(std::as_bytes(std::span(texels))));
         entries.push_back({texture.getSampledHandle(), 0});

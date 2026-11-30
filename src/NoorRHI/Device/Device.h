@@ -18,6 +18,7 @@ namespace NoorRHI {
 
 class SurfaceProvider;
 namespace Backend {
+struct Access;
 struct Device;
 }
 
@@ -46,7 +47,6 @@ struct DeviceFeatures {
 };
 
 struct DeviceInfo {
-    GraphicsApi api = GraphicsApi::Vulkan;
     std::string name;
     std::uint32_t vendorId = 0;
     std::uint32_t deviceId = 0;
@@ -98,16 +98,14 @@ public:
     bool isFinished(Token token) const;
     [[nodiscard]] std::expected<void, Error> waitIdle();
 
-    Backend::Device* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::shared_ptr<Backend::Device> backend;
 };
 
-#if defined(__EMSCRIPTEN__)
-//! The browser gives the GPU only through promises, so a page asks for it here and opens its Device once ready reports success.
-void requestWebGpu(const DeviceNeeds& needs, std::function<void(std::expected<void, Error>)> ready);
-#endif
+//! A browser gives the GPU only through promises, so an app asks for it here and opens its Device once ready reports success; elsewhere ready runs at once.
+void requestDevice(const DeviceNeeds& needs, std::function<void(std::expected<void, Error>)> ready);
 
 }

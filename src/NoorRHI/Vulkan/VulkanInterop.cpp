@@ -70,7 +70,7 @@ std::uintptr_t toAddress(const Handle handle) {
 }
 
 const Backend::VulkanImage* getVulkanImage(const Image& image) {
-    return image ? static_cast<const Backend::VulkanImage*>(image.getBackend()) : nullptr;
+    return image ? static_cast<const Backend::VulkanImage*>(Backend::Access::get(image)) : nullptr;
 }
 
 }
@@ -78,7 +78,7 @@ const Backend::VulkanImage* getVulkanImage(const Image& image) {
 std::expected<DeviceHandles, Error> getDeviceHandles(const Device& device) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    const auto& owner = static_cast<const Backend::VulkanDevice&>(*device.getBackend());
+    const auto& owner = static_cast<const Backend::VulkanDevice&>(*Backend::Access::get(device));
     const Backend::QueueState& graphics = owner.queues[static_cast<std::size_t>(Queue::Graphics)];
     const auto properties = owner.physicalDevice.getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceIDProperties>();
     DeviceHandles handles{
@@ -96,19 +96,19 @@ std::expected<DeviceHandles, Error> getDeviceHandles(const Device& device) {
 std::expected<void, Error> savePipelineCache(Device& device) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
     if (!owner.pipelineCache)
         return {};
     return owner.pipelineCache->save();
 }
 
 std::expected<std::uintptr_t, Error> getCommandBuffer(const CommandList& list) {
-    auto* vulkanList = static_cast<Backend::VulkanCommandList*>(list.getBackend());
+    auto* vulkanList = static_cast<Backend::VulkanCommandList*>(Backend::Access::get(list));
     if (!vulkanList || vulkanList->closed)
         return fail(ErrorCode::InvalidState, "the command list is not open");
     //! The caller may record anything, so the list waits for all earlier commands and later commands wait for the caller's.
     vulkanList->synchronize(vk::PipelineStageFlagBits2::eAllCommands);
-    vulkanList->boundPipelines = {};
+    vulkanList->bound = {};
     vulkanList->boundRoot = ~vk::DeviceAddress{0};
     vulkanList->boundIndices = 0;
     return toAddress(vulkanList->pool.commands);
@@ -149,7 +149,7 @@ std::expected<ExternalHandle, Error> SharedSemaphore::open(Device& opened) {
     close();
     if (!opened)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::VulkanDevice&>(*opened.getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(opened));
     if (!owner.exportsSemaphores)
         return fail(ErrorCode::Unsupported, std::format("the Vulkan device has no {}", Backend::externalSemaphoreExtension));
     const vk::ExportSemaphoreCreateInfo exportInfo(Backend::externalSemaphoreHandle);
@@ -169,7 +169,7 @@ std::expected<ExternalHandle, Error> SharedSemaphore::open(Device& opened) {
 std::expected<void, Error> SharedSemaphore::signal() {
     if (!semaphore)
         return fail(ErrorCode::InvalidState, "the shared semaphore is not open");
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device->getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(*device));
     std::unique_ptr<Backend::VulkanCommandList> list = owner.openList(Queue::Graphics);
     std::expected<Token, Error> token = owner.submit(*list, {}, {{}, vk::Semaphore(reinterpret_cast<VkSemaphore>(semaphore))});
     if (!token)
@@ -180,7 +180,7 @@ std::expected<void, Error> SharedSemaphore::signal() {
 void SharedSemaphore::close() {
     if (!semaphore)
         return;
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device->getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(*device));
     owner.retire([&owner, retired = vk::Semaphore(reinterpret_cast<VkSemaphore>(semaphore))] { owner.device->destroySemaphore(retired); });
     semaphore = 0;
     device = nullptr;

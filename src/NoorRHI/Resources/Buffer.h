@@ -14,6 +14,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct Buffer;
 std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device, std::size_t bytes, std::size_t alignment, BufferMemory memory);
 std::uint64_t getAddress(const Buffer& buffer);
@@ -55,7 +56,6 @@ public:
     BufferElement<T>::Pointer getPtr() const { return typename BufferElement<T>::Pointer(address); }
     std::size_t getSize() const { return count; }
     std::size_t getByteSize() const { return count * sizeof(T); }
-    Backend::Buffer* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
     [[nodiscard]] std::expected<void, Error> upload(const std::span<const T> data, const std::size_t offset = 0) {
@@ -81,6 +81,7 @@ public:
     }
 
 private:
+    friend struct Backend::Access;
     std::shared_ptr<Backend::Buffer> backend;
     std::uint64_t address = 0;
     std::size_t count = 0;

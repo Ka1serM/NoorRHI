@@ -8,22 +8,29 @@ namespace NoorRHI {
 
 namespace {
 
-std::expected<std::uint32_t, Error> writeImageDescriptor(Backend::VulkanImage& image, const bool storage) {
+std::expected<void, Error> createImageView(Backend::VulkanImage& image, const bool storage) {
     const bool luminance = !storage && (image.publicFormat == ImageFormat::L8Unorm || image.publicFormat == ImageFormat::L8Srgb);
     const vk::ComponentMapping components =
         luminance ? vk::ComponentMapping{vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eOne}
                   : vk::ComponentMapping{};
     const vk::ImageViewUsageCreateInfo usage(storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled);
-    const vk::ImageViewCreateInfo info({}, image.image, vk::ImageViewType::e2D, image.format, components, {image.aspect, 0, image.mipLevels, 0, 1}, &usage);
-    Backend::VulkanDevice& device = *image.device;
-    std::expected<vk::UniqueImageView, Error> view = Backend::checkVulkan(device.device->createImageViewUnique(info), "vkCreateImageView");
+    //! A sampled view of a depth and stencil image may have only one aspect.
+    const vk::ImageAspectFlags aspect = storage ? image.aspect : image.aspect & ~vk::ImageAspectFlagBits::eStencil;
+    const vk::ImageViewCreateInfo info({}, image.image, vk::ImageViewType::e2D, image.format, components, {aspect, 0, image.mipLevels, 0, 1}, &usage);
+    std::expected<vk::UniqueImageView, Error> view = Backend::checkVulkan(image.device->device->createImageViewUnique(info), "vkCreateImageView");
     if (!view)
         return std::unexpected(std::move(view.error()));
-    vk::UniqueImageView& target = storage ? image.storageView : image.sampledView;
-    target = std::move(*view);
+    (storage ? image.storageView : image.sampledView) = std::move(*view);
+    return {};
+}
+
+std::expected<std::uint32_t, Error> writeImageDescriptor(Backend::VulkanImage& image, const bool storage) {
+    if (std::expected<void, Error> created = createImageView(image, storage); !created)
+        return std::unexpected(std::move(created.error()));
+    Backend::VulkanDevice& device = *image.device;
     return device.writeDescriptor(device.textureSlots, storage ? Backend::storageImageBinding : Backend::sampledImageBinding,
                                   storage ? vk::DescriptorType::eStorageImage : vk::DescriptorType::eSampledImage,
-                                  vk::DescriptorImageInfo({}, *target, vk::ImageLayout::eGeneral));
+                                  vk::DescriptorImageInfo({}, storage ? *image.storageView : *image.sampledView, vk::ImageLayout::eGeneral));
 }
 
 std::expected<void, Error> allocateExternal(Backend::VulkanDevice& device, Backend::VulkanImage& image, const vk::ImageCreateInfo& createInfo) {
@@ -80,7 +87,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     const bool external = hasUsage(desc.usage, ImageUsage::ExternalMemory);
     if (std::expected<void, Error> checked = Backend::checkImageDesc(desc); !checked)
         return checked;
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
     if (external && !owner.exportsMemory)
         return fail(ErrorCode::Unsupported, std::format("the Vulkan device has no {}", Backend::externalMemoryExtension));
     const vk::FormatFeatureFlags features = owner.physicalDevice.getFormatProperties(owner.getFormat(desc.format)).optimalTilingFeatures;
@@ -88,7 +95,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
         return fail(ErrorCode::Unsupported, "the Vulkan device cannot use this depth format as an attachment");
 
     vk::ImageUsageFlags usageFlags = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
-    if (hasUsage(desc.usage, ImageUsage::Sampled))
+    if (hasUsage(desc.usage, ImageUsage::Sampled) || hasUsage(desc.usage, ImageUsage::Bindless))
         usageFlags |= vk::ImageUsageFlagBits::eSampled;
     if (hasUsage(desc.usage, ImageUsage::Storage))
         usageFlags |= vk::ImageUsageFlagBits::eStorage;
@@ -144,11 +151,14 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
             return std::unexpected(std::move(slot.error()));
         result->storageSlot = *slot;
     }
-    if (hasUsage(desc.usage, ImageUsage::Sampled)) {
+    if (hasUsage(desc.usage, ImageUsage::Bindless)) {
         std::expected<std::uint32_t, Error> slot = writeImageDescriptor(*result, false);
         if (!slot)
             return std::unexpected(std::move(slot.error()));
         result->sampledSlot = *slot;
+    } else if (hasUsage(desc.usage, ImageUsage::Sampled)) {
+        if (std::expected<void, Error> created = createImageView(*result, false); !created)
+            return created;
     }
     std::expected<Token, Error> initialized = owner.execute([&result](Backend::VulkanCommandList& list) {
         Backend::recordImageBarrier(list.pool.commands, result->image, result->aspect, vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral);

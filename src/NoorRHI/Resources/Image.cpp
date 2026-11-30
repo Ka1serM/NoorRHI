@@ -8,8 +8,8 @@ namespace NoorRHI {
 
 std::expected<void, Error> Backend::checkImageDesc(const ImageDesc& desc) {
     const FormatInfo info = getFormatInfo(desc.format);
-    const bool attachmentOnly =
-        !hasUsage(desc.usage, ImageUsage::Sampled) && !hasUsage(desc.usage, ImageUsage::Storage) && !hasUsage(desc.usage, ImageUsage::ExternalMemory);
+    const bool attachmentOnly = !hasUsage(desc.usage, ImageUsage::Sampled) && !hasUsage(desc.usage, ImageUsage::Bindless)
+                                && !hasUsage(desc.usage, ImageUsage::Storage) && !hasUsage(desc.usage, ImageUsage::ExternalMemory);
     if (desc.width == 0 || desc.height == 0)
         return fail(ErrorCode::InvalidArgument, "an image needs a width and a height");
     if (desc.format == ImageFormat::Undefined)
@@ -20,10 +20,10 @@ std::expected<void, Error> Backend::checkImageDesc(const ImageDesc& desc) {
         return fail(ErrorCode::InvalidArgument, "stencil images are attachments only");
     if (desc.mipLevels == 0 || desc.mipLevels > static_cast<std::uint32_t>(std::bit_width(std::max(desc.width, desc.height))))
         return fail(ErrorCode::InvalidArgument, "the mip level count must be between one and the full chain of the extent");
-    if (desc.mipLevels > 1 && desc.usage != ImageUsage::Sampled)
-        return fail(ErrorCode::InvalidArgument, "only sampled-only images have mip chains");
-    if (info.blockExtent > 1 && desc.usage != ImageUsage::Sampled)
-        return fail(ErrorCode::InvalidArgument, "block-compressed images are sampled-only");
+    if (desc.mipLevels > 1 && !isTextureOnly(desc.usage))
+        return fail(ErrorCode::InvalidArgument, "only images with no usage but Sampled and Bindless have mip chains");
+    if (info.blockExtent > 1 && !isTextureOnly(desc.usage))
+        return fail(ErrorCode::InvalidArgument, "block-compressed images have no usage but Sampled and Bindless");
     if (desc.samples != 1 && desc.samples != 4)
         return fail(ErrorCode::InvalidArgument, "an image has 1 or 4 samples");
     if (desc.samples > 1 && (!attachmentOnly || desc.mipLevels > 1 || info.integer))

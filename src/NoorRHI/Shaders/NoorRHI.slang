@@ -1,5 +1,10 @@
 module NoorRHI;
 
+public typealias Texture = Texture2D<float4>;
+public typealias UintTexture = Texture2D<uint4>;
+public typealias DepthTexture = Texture2D<float>;
+public typealias TextureSampler = SamplerState;
+
 #if defined(NOORRHI_WEBGPU) && !defined(NOORRHI_RAYTRACING_FALLBACK)
 #define NOORRHI_RAYTRACING_FALLBACK
 #endif

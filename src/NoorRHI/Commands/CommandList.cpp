@@ -27,7 +27,7 @@ bool isAligned(const std::uint64_t address) {
 bool checkDraw(Backend::CommandList& list, const GraphicsPipeline& pipeline) {
     if (!list.check(list.rendering, ErrorCode::InvalidState, "draws must be inside beginRender and endRender"))
         return false;
-    const Backend::GraphicsPipeline& graphics = *pipeline.getBackend();
+    const Backend::GraphicsPipeline& graphics = *Backend::Access::get(pipeline);
     if (!list.check(graphics.ready, ErrorCode::InvalidState, "the graphics pipeline is still compiling or failed to compile"))
         return false;
     return list.check(graphics.colorFormat == list.render.colorFormat && graphics.depthFormat == list.render.depthFormat
@@ -55,20 +55,20 @@ void CommandList::dispatchBytes(const ComputePipeline& pipeline, const DispatchS
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(static_cast<bool>(pipeline), ErrorCode::InvalidArgument, "dispatch needs an open compute pipeline")
         || !list->check(!list->rendering, ErrorCode::InvalidState, "dispatch is not allowed inside beginRender")
-        || !list->check(pipeline.getBackend()->ready, ErrorCode::InvalidState, "the compute pipeline is still compiling or failed to compile"))
+        || !list->check(Backend::Access::get(pipeline)->ready, ErrorCode::InvalidState, "the compute pipeline is still compiling or failed to compile"))
         return;
-    const DispatchSize group = pipeline.getBackend()->threadGroupSize;
+    const DispatchSize group = Backend::Access::get(pipeline)->threadGroupSize;
     const auto groups = [](const std::uint32_t count, const std::uint32_t size) { return count / size + (count % size != 0); };
-    list->dispatch(*pipeline.getBackend(), {groups(threads.x, group.x), groups(threads.y, group.y), groups(threads.z, group.z)}, arguments);
+    list->dispatch(*Backend::Access::get(pipeline), {groups(threads.x, group.x), groups(threads.y, group.y), groups(threads.z, group.z)}, arguments);
 }
 
 void CommandList::dispatchIndirectBytes(const ComputePipeline& pipeline, const Ptr<DispatchSize> groups, const std::span<const std::byte> arguments) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(pipeline && groups, ErrorCode::InvalidArgument, "dispatchIndirect needs an open compute pipeline and arguments")
         || !list->check(!list->rendering, ErrorCode::InvalidState, "dispatchIndirect is not allowed inside beginRender")
-        || !list->check(pipeline.getBackend()->ready, ErrorCode::InvalidState, "the compute pipeline is still compiling or failed to compile"))
+        || !list->check(Backend::Access::get(pipeline)->ready, ErrorCode::InvalidState, "the compute pipeline is still compiling or failed to compile"))
         return;
-    list->dispatchIndirect(*pipeline.getBackend(), groups.getAddress(), arguments);
+    list->dispatchIndirect(*Backend::Access::get(pipeline), groups.getAddress(), arguments);
 }
 
 void CommandList::beginConcurrent() {
@@ -154,12 +154,20 @@ void CommandList::setStencilReference(const std::uint32_t reference) {
     list->setStencilReference(reference);
 }
 
+void CommandList::setBindGroup(const std::uint32_t index, const BindGroup& group) {
+    Backend::CommandList* list = getRecording(backend);
+    if (!list || !list->check(index < maxBindGroups && group, ErrorCode::InvalidArgument, "setBindGroup needs an open bind group and an index below 2"))
+        return;
+    list->groups[index] = Backend::Access::share(group);
+    list->bindGroup(index);
+}
+
 void CommandList::drawBytes(const GraphicsPipeline& pipeline, const std::uint32_t vertexCount, const std::uint32_t instanceCount,
                             const std::span<const std::byte> arguments) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(static_cast<bool>(pipeline), ErrorCode::InvalidArgument, "draw needs an open graphics pipeline") || !checkDraw(*list, pipeline))
         return;
-    list->draw(*pipeline.getBackend(), vertexCount, instanceCount, arguments);
+    list->draw(*Backend::Access::get(pipeline), vertexCount, instanceCount, arguments);
 }
 
 void CommandList::drawIndexedBytes(const GraphicsPipeline& pipeline, const Ptr<std::uint32_t> indices, const std::uint32_t indexCount,
@@ -170,7 +178,7 @@ void CommandList::drawIndexedBytes(const GraphicsPipeline& pipeline, const Ptr<s
                         "an indexed draw needs an open graphics pipeline and 4-byte aligned indices")
         || !checkDraw(*list, pipeline))
         return;
-    list->drawIndexed(*pipeline.getBackend(), indices.getAddress(), indexCount, instanceCount, arguments);
+    list->drawIndexed(*Backend::Access::get(pipeline), indices.getAddress(), indexCount, instanceCount, arguments);
 }
 
 void CommandList::drawIndirectBytes(const GraphicsPipeline& pipeline, const Ptr<std::uint32_t> indices, const std::uint64_t commands,
@@ -181,7 +189,7 @@ void CommandList::drawIndirectBytes(const GraphicsPipeline& pipeline, const Ptr<
                         "the draws, indices and count of an indirect draw need 4-byte alignment")
         || !checkDraw(*list, pipeline) || maxDraws == 0)
         return;
-    list->drawIndirect(*pipeline.getBackend(), {indices.getAddress(), commands, count.getAddress(), maxDraws}, arguments);
+    list->drawIndirect(*Backend::Access::get(pipeline), {indices.getAddress(), commands, count.getAddress(), maxDraws}, arguments);
 }
 
 void CommandList::traceRaysBytes(const RayTracingPipeline& pipeline, const Shader& raygen, const DispatchSize size,
@@ -190,7 +198,7 @@ void CommandList::traceRaysBytes(const RayTracingPipeline& pipeline, const Shade
     if (!list || !list->check(pipeline && raygen, ErrorCode::InvalidArgument, "traceRays needs an open pipeline and shader")
         || !list->check(!list->rendering, ErrorCode::InvalidState, "traceRays is not allowed inside beginRender"))
         return;
-    pipeline.getBackend()->traceRays(*list, raygen, size, arguments);
+    Backend::Access::get(pipeline)->traceRays(*list, raygen, size, arguments);
 }
 
 void CommandList::copy(const Image& source, const Image& destination, const std::optional<Rect> sourceRegion) {
@@ -213,7 +221,7 @@ void CommandList::copy(const Image& source, const Image& destination, const std:
                         "a scaled copy needs filterable formats and a block-compressed copy needs a block-aligned region of the destination size")
         || !list->check(direct || list->queue == Queue::Graphics, ErrorCode::InvalidArgument, "a scaled or converting copy needs the graphics queue"))
         return;
-    list->copy(*source.getBackend(), *destination.getBackend(), region);
+    list->copy(*Backend::Access::get(source), *Backend::Access::get(destination), region);
 }
 
 void CommandList::copyBytes(const std::uint64_t address, const std::size_t bufferBytes, const std::size_t offset, const Image& destination,
@@ -231,7 +239,7 @@ void CommandList::copyBytes(const std::uint64_t address, const std::size_t buffe
         || !list->check(offset % info.blockBytes == 0 && offset % 4 == 0, ErrorCode::InvalidArgument, "the copy offset is not a multiple of the block size")
         || !list->check(!info.depth && destination.getSamples() == 1, ErrorCode::InvalidArgument, "a buffer copies only to a single-sampled color image"))
         return;
-    list->copy(address + offset, *destination.getBackend(), level);
+    list->copy(address + offset, *Backend::Access::get(destination), level);
 }
 
 void CommandList::uploadBytes(const std::uint64_t address, const std::span<const std::byte> data) {
@@ -252,14 +260,14 @@ void CommandList::beginTimestamp(const TimestampQuery& query) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(static_cast<bool>(query), ErrorCode::InvalidArgument, "beginTimestamp needs an open query"))
         return;
-    list->beginTimestamp(*query.getBackend());
+    list->beginTimestamp(*Backend::Access::get(query));
 }
 
 void CommandList::endTimestamp(const TimestampQuery& query) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(static_cast<bool>(query), ErrorCode::InvalidArgument, "endTimestamp needs an open query"))
         return;
-    list->endTimestamp(*query.getBackend());
+    list->endTimestamp(*Backend::Access::get(query));
 }
 
 void CommandList::pushLabel(const std::string_view name) {

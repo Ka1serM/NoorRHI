@@ -52,6 +52,8 @@ enum class ImageUsage : std::uint32_t {
     ColorAttachment = 1u << 2,
     DepthAttachment = 1u << 3,
     ExternalMemory = 1u << 4,
+    //! A TextureHandle for shaders that sample the image without a bind group.
+    Bindless = 1u << 5,
 };
 
 constexpr ImageUsage operator|(const ImageUsage a, const ImageUsage b) {
@@ -59,6 +61,10 @@ constexpr ImageUsage operator|(const ImageUsage a, const ImageUsage b) {
 }
 constexpr bool hasUsage(const ImageUsage usage, const ImageUsage flag) {
     return (static_cast<std::uint32_t>(usage) & static_cast<std::uint32_t>(flag)) != 0;
+}
+constexpr bool isTextureOnly(const ImageUsage usage) {
+    constexpr auto texture = static_cast<std::uint32_t>(ImageUsage::Sampled | ImageUsage::Bindless);
+    return usage != ImageUsage::None && (static_cast<std::uint32_t>(usage) & ~texture) == 0;
 }
 
 struct FormatInfo {

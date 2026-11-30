@@ -21,6 +21,8 @@ public:
     const std::string& getText() const { return text; }
     bool hasFunction(std::string_view name) const;
     std::vector<std::uint32_t> listBindings(std::uint32_t group) const;
+    //! The bindings of group that the entry point and the functions it calls use.
+    std::vector<std::uint32_t> listBindings(std::uint32_t group, std::string_view entryPoint) const;
     //! A variable at binding moves to target, and when target already has a variable of the same type, the two become one.
     [[nodiscard]] std::expected<void, Error> moveBinding(std::uint32_t group, std::uint32_t binding, std::uint32_t target);
     //! The named function takes the donor function of that name, and the names in the donor link to host functions and structs of the same name.

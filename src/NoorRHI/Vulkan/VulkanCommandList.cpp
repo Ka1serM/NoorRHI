@@ -9,7 +9,7 @@ namespace NoorRHI {
 
 CommandList::CommandList(Device& device, const Queue queue) {
     if (device)
-        backend = static_cast<Backend::VulkanDevice&>(*device.getBackend()).openList(queue);
+        backend = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device)).openList(queue);
 }
 
 namespace Backend {
@@ -90,14 +90,26 @@ void VulkanCommandList::pushRoot(const std::span<const std::byte> arguments) {
     pool.commands.pushConstants(*device->pipelineLayout, vk::ShaderStageFlagBits::eAll, 0, sizeof(address), &address);
 }
 
-void VulkanCommandList::bind(const vk::PipelineBindPoint point, const vk::Pipeline pipeline) {
-    vk::Pipeline& bound = boundPipelines[point == vk::PipelineBindPoint::eCompute ? 0 : point == vk::PipelineBindPoint::eGraphics ? 1 : 2];
-    if (bound == pipeline)
-        return;
-    if (!bound)
-        pool.commands.bindDescriptorSets(point, *device->pipelineLayout, 0, device->descriptorSet, {});
-    bound = pipeline;
-    pool.commands.bindPipeline(point, pipeline);
+bool VulkanCommandList::bind(const vk::PipelineBindPoint point, const vk::Pipeline pipeline, const vk::PipelineLayout layout, const BindLayouts& layouts) {
+    if (!checkGroups(layouts))
+        return false;
+    BoundState& state = bound[point == vk::PipelineBindPoint::eCompute ? 0 : point == vk::PipelineBindPoint::eGraphics ? 1 : 2];
+    if (state.layout != layout) {
+        pool.commands.bindDescriptorSets(point, layout, bindlessSet, device->descriptorSet, {});
+        state.layout = layout;
+        state.groups = {};
+    }
+    for (std::uint32_t index = 0; index < maxBindGroups; ++index) {
+        if (!layouts[index] || state.groups[index] == groups[index].get())
+            continue;
+        state.groups[index] = groups[index].get();
+        pool.commands.bindDescriptorSets(point, layout, index, static_cast<const VulkanBindGroup&>(*groups[index]).set, {});
+    }
+    if (state.pipeline != pipeline) {
+        state.pipeline = pipeline;
+        pool.commands.bindPipeline(point, pipeline);
+    }
+    return true;
 }
 
 bool VulkanCommandList::bindIndices(const std::uint64_t address) {
@@ -157,7 +169,9 @@ void VulkanCommandList::endConcurrent() {
 
 void VulkanCommandList::dispatch(const ComputePipeline& pipeline, const DispatchSize groups, const std::span<const std::byte> arguments) {
     synchronize(vk::PipelineStageFlagBits2::eComputeShader);
-    bind(vk::PipelineBindPoint::eCompute, static_cast<const VulkanComputePipeline&>(pipeline).pipeline);
+    const auto& native = static_cast<const VulkanComputePipeline&>(pipeline);
+    if (!bind(vk::PipelineBindPoint::eCompute, native.pipeline, native.layout, native.layouts))
+        return;
     pushRoot(arguments);
     pool.commands.dispatch(groups.x, groups.y, groups.z);
 }
@@ -167,14 +181,16 @@ void VulkanCommandList::dispatchIndirect(const ComputePipeline& pipeline, const 
     if (!check(buffer.has_value(), ErrorCode::InvalidArgument, "the indirect arguments are not in a buffer of this device"))
         return;
     synchronize(vk::PipelineStageFlagBits2::eComputeShader, vk::PipelineStageFlagBits2::eDrawIndirect);
-    bind(vk::PipelineBindPoint::eCompute, static_cast<const VulkanComputePipeline&>(pipeline).pipeline);
+    const auto& native = static_cast<const VulkanComputePipeline&>(pipeline);
+    if (!bind(vk::PipelineBindPoint::eCompute, native.pipeline, native.layout, native.layouts))
+        return;
     pushRoot(arguments);
     pool.commands.dispatchIndirect(buffer->buffer, buffer->offset);
 }
 
 void VulkanCommandList::beginRender(const RenderTarget& target) {
     synchronize(renderStages, renderReadStages);
-    const auto& color = static_cast<const VulkanImage&>(*target.color->getBackend());
+    const auto& color = static_cast<const VulkanImage&>(*Backend::Access::get(*target.color));
     const vk::AttachmentLoadOp load = target.clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
     vk::RenderingAttachmentInfo colorAttachment =
         vk::RenderingAttachmentInfo()
@@ -185,7 +201,7 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
             .setClearValue(vk::ClearColorValue(std::array{target.clearColor.x, target.clearColor.y, target.clearColor.z, target.clearColor.w}));
     if (target.resolve)
         colorAttachment.setResolveMode(vk::ResolveModeFlagBits::eAverage)
-            .setResolveImageView(*static_cast<const VulkanImage&>(*target.resolve->getBackend()).view)
+            .setResolveImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*target.resolve)).view)
             .setResolveImageLayout(vk::ImageLayout::eGeneral);
     vk::Rect2D area({0, 0}, {color.width, color.height});
     if (target.area) {
@@ -198,12 +214,12 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
     vk::RenderingInfo rendering = vk::RenderingInfo().setRenderArea(area).setLayerCount(1).setColorAttachments(colorAttachment);
     vk::RenderingAttachmentInfo depthAttachment;
     if (target.depth) {
-        depthAttachment.setImageView(*static_cast<const VulkanImage&>(*target.depth->getBackend()).view)
+        depthAttachment.setImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*target.depth)).view)
             .setImageLayout(vk::ImageLayout::eGeneral)
             .setLoadOp(load)
             .setStoreOp(vk::AttachmentStoreOp::eStore)
             .setClearValue(vk::ClearDepthStencilValue(target.clearDepth, target.clearStencil));
-        const vk::ImageAspectFlags aspect = static_cast<const VulkanImage&>(*target.depth->getBackend()).aspect;
+        const vk::ImageAspectFlags aspect = static_cast<const VulkanImage&>(*Backend::Access::get(*target.depth)).aspect;
         if (aspect & vk::ImageAspectFlagBits::eDepth)
             rendering.setPDepthAttachment(&depthAttachment);
         if (aspect & vk::ImageAspectFlagBits::eStencil)
@@ -229,7 +245,7 @@ void VulkanCommandList::endRender(const RenderEnd& end) {
                                                   .setLoadOp(vk::AttachmentLoadOp::eLoad)
                                                   .setStoreOp(end.keepColor ? vk::AttachmentStoreOp::eStore : vk::AttachmentStoreOp::eDontCare)
                                                   .setResolveMode(vk::ResolveModeFlagBits::eAverage)
-                                                  .setResolveImageView(*static_cast<const VulkanImage&>(*end.resolve->getBackend()).view)
+                                                  .setResolveImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*end.resolve)).view)
                                                   .setResolveImageLayout(vk::ImageLayout::eGeneral);
     pool.commands.beginRendering(vk::RenderingInfo().setRenderArea(renderArea).setLayerCount(1).setColorAttachments(color));
     pool.commands.endRendering();
@@ -245,7 +261,9 @@ void VulkanCommandList::setStencilReference(const std::uint32_t reference) {
 
 void VulkanCommandList::draw(const GraphicsPipeline& pipeline, const std::uint32_t vertexCount, const std::uint32_t instanceCount,
                              const std::span<const std::byte> arguments) {
-    bind(vk::PipelineBindPoint::eGraphics, static_cast<const VulkanGraphicsPipeline&>(pipeline).pipeline);
+    const auto& native = static_cast<const VulkanGraphicsPipeline&>(pipeline);
+    if (!bind(vk::PipelineBindPoint::eGraphics, native.pipeline, native.layout, native.layouts))
+        return;
     pushRoot(arguments);
     pool.commands.draw(vertexCount, instanceCount, 0, 0);
 }
@@ -254,7 +272,9 @@ void VulkanCommandList::drawIndexed(const GraphicsPipeline& pipeline, const std:
                                     const std::uint32_t instanceCount, const std::span<const std::byte> arguments) {
     if (!bindIndices(indices))
         return;
-    bind(vk::PipelineBindPoint::eGraphics, static_cast<const VulkanGraphicsPipeline&>(pipeline).pipeline);
+    const auto& native = static_cast<const VulkanGraphicsPipeline&>(pipeline);
+    if (!bind(vk::PipelineBindPoint::eGraphics, native.pipeline, native.layout, native.layouts))
+        return;
     pushRoot(arguments);
     pool.commands.drawIndexed(indexCount, instanceCount, 0, 0, 0);
 }
@@ -266,7 +286,9 @@ void VulkanCommandList::drawIndirect(const GraphicsPipeline& pipeline, const Ind
                "the indirect draws or their count are not in a buffer of this device")
         || !bindIndices(draw.indices))
         return;
-    bind(vk::PipelineBindPoint::eGraphics, static_cast<const VulkanGraphicsPipeline&>(pipeline).pipeline);
+    const auto& native = static_cast<const VulkanGraphicsPipeline&>(pipeline);
+    if (!bind(vk::PipelineBindPoint::eGraphics, native.pipeline, native.layout, native.layouts))
+        return;
     pushRoot(arguments);
     if (draw.indices && count)
         return pool.commands.drawIndexedIndirectCount(commands->buffer, commands->offset, count->buffer, count->offset, draw.maxDraws, sizeof(DrawIndexedArgs));
@@ -285,7 +307,7 @@ void VulkanCommandList::traceRays(const VulkanRayTracingPipeline& tracing, const
     if (!check(found != tracing.raygenRegions.end(), ErrorCode::InvalidArgument, "the shader is not a ray generation shader of the pipeline"))
         return;
     synchronize(vk::PipelineStageFlagBits2::eRayTracingShaderKHR);
-    bind(vk::PipelineBindPoint::eRayTracingKHR, tracing.linked->pipeline);
+    bind(vk::PipelineBindPoint::eRayTracingKHR, tracing.linked->pipeline, *device->pipelineLayout, {});
     pushRoot(arguments);
     pool.commands.traceRaysKHR(found->second, tracing.missRegion, tracing.hitRegion, tracing.callableRegion, size.x, size.y, size.z);
 }

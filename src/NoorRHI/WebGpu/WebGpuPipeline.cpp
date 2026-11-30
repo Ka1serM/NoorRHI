@@ -104,11 +104,7 @@ std::expected<Backend::WebGpuPreparedShader, Error> translateModule(const Backen
         return fail(ErrorCode::Unsupported, "a WebGPU shader with storage images needs the texture-formats-tier2 feature");
     if (std::expected<void, Error> moved = moveUnusedPools(wgsl, owner.sampledRanges); !moved)
         return std::unexpected(std::move(moved.error()));
-    Backend::BindingSet bindings;
-    for (const std::uint32_t binding : wgsl.listBindings(0))
-        if (binding < bindings.size())
-            bindings.set(binding);
-    return Backend::WebGpuPreparedShader{wgsl.getText(), bindings};
+    return Backend::WebGpuPreparedShader{wgsl.getText()};
 }
 
 std::expected<Backend::WebGpuShaderModule, Error> compileModule(Backend::WebGpuDevice& owner, const std::string_view code) {
@@ -124,8 +120,9 @@ std::expected<Backend::WebGpuShaderModule, Error> compileModule(Backend::WebGpuD
             return std::unexpected(std::move(translated.error()));
         prepared = std::move(*translated);
     }
+    auto text = std::make_shared<const std::string>(std::move(prepared->text));
     wgpu::ShaderSourceWGSL source;
-    source.code = wgpu::StringView(prepared->text.data(), prepared->text.size());
+    source.code = wgpu::StringView(text->data(), text->size());
     const wgpu::ShaderModuleDescriptor descriptor{.nextInChain = &source};
     std::lock_guard lock(owner.mutex);
     if (const auto cached = owner.shaderModules.find(code); cached != owner.shaderModules.end())
@@ -134,7 +131,7 @@ std::expected<Backend::WebGpuShaderModule, Error> compileModule(Backend::WebGpuD
     wgpu::ShaderModule module = owner.device.CreateShaderModule(&descriptor);
     if (std::expected<void, Error> created = asShaderError(owner.popErrorScope("compiling WGSL")); !created)
         return std::unexpected(std::move(created.error()));
-    return owner.shaderModules.emplace(std::string(code), Backend::WebGpuShaderModule{std::move(module), prepared->bindings}).first->second;
+    return owner.shaderModules.emplace(std::string(code), Backend::WebGpuShaderModule{std::move(module), std::move(text)}).first->second;
 }
 
 std::expected<Backend::WebGpuShaderModule, Error> createModule(Backend::WebGpuDevice& owner, const Shader& shader) {
@@ -146,6 +143,21 @@ std::expected<Backend::WebGpuShaderModule, Error> createModule(Backend::WebGpuDe
             return cached->second;
     }
     return compileModule(owner, code);
+}
+
+Backend::BindingSet getEntryBindings(const Backend::WebGpuShaderModule& module, const Shader& shader) {
+    Backend::BindingSet bindings;
+    for (const std::uint32_t binding : WgslModule(*module.text).listBindings(0, shader.entryPoint))
+        if (binding < bindings.size())
+            bindings.set(binding);
+    return bindings;
+}
+
+bool usesPools(const Backend::BindingSet& bindings) {
+    for (std::uint32_t binding = Backend::sampledPoolBindings.front().first; binding <= Backend::samplerBinding; ++binding)
+        if (bindings[binding])
+            return true;
+    return false;
 }
 
 wgpu::StringView getEntryPoint(const Shader& shader) {
@@ -190,7 +202,7 @@ namespace Backend {
 std::expected<void, Error> prepareShader(NoorRHI::Device& device, const Shader& shader) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<WebGpuDevice&>(*Backend::Access::get(device));
     const std::span<const std::byte> bytes = shader.getCode(false, false);
     const std::string_view code(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     {
@@ -204,6 +216,18 @@ std::expected<void, Error> prepareShader(NoorRHI::Device& device, const Shader& 
     std::lock_guard lock(owner.mutex);
     owner.preparedShaders.try_emplace(std::string(code), std::move(*prepared));
     return {};
+}
+
+std::expected<std::vector<std::byte>, Error> replaceModuleFunctions(const Shader& shader, const std::span<const std::string_view> names,
+                                                                   const std::span<const std::byte> donor) {
+    const std::span<const std::byte> code = shader.getCode(false, false);
+    WgslModule module{std::string(reinterpret_cast<const char*>(code.data()), code.size())};
+    const std::string_view donorText(reinterpret_cast<const char*>(donor.data()), donor.size());
+    for (const std::string_view name : names)
+        if (std::expected<void, Error> replaced = module.replaceFunction(name, donorText); !replaced)
+            return std::unexpected(std::move(replaced.error()));
+    const std::span<const std::byte> bytes = std::as_bytes(std::span(module.getText()));
+    return std::vector<std::byte>(bytes.begin(), bytes.end());
 }
 
 void WebGpuComputePipeline::poll() {
@@ -230,16 +254,24 @@ std::expected<std::shared_ptr<ComputePipeline>, Error> openComputePipeline(NoorR
         return fail(ErrorCode::InvalidState, "the device is not open");
     if (std::expected<void, Error> checked = checkShader(shader, ShaderStage::Compute); !checked)
         return std::unexpected(std::move(checked.error()));
-    auto& owner = static_cast<WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<WebGpuDevice&>(*Backend::Access::get(device));
     std::expected<Backend::WebGpuShaderModule, Error> module = createModule(owner, shader);
     if (!module)
         return std::unexpected(std::move(module.error()));
-    wgpu::ComputePipelineDescriptor descriptor{.layout = owner.computeLayout};
-    descriptor.compute.module = module->module;
-    descriptor.compute.entryPoint = getEntryPoint(shader);
+    std::expected<BindLayouts, Error> layouts = owner.getBindLayouts(shader.groups);
+    if (!layouts)
+        return std::unexpected(std::move(layouts.error()));
     auto result = std::make_shared<WebGpuComputePipeline>();
     result->threadGroupSize = shader.threadGroupSize;
-    result->bindings = module->bindings;
+    result->bindings = getEntryBindings(*module, shader);
+    result->pools = usesPools(result->bindings);
+    result->layouts = *layouts;
+    std::expected<wgpu::PipelineLayout, Error> layout = owner.createPipelineLayout(true, {result->pools, result->layouts});
+    if (!layout)
+        return std::unexpected(std::move(layout.error()));
+    wgpu::ComputePipelineDescriptor descriptor{.layout = *layout};
+    descriptor.compute.module = module->module;
+    descriptor.compute.entryPoint = getEntryPoint(shader);
     result->compilation.device = owner.shared_from_this();
     std::lock_guard lock(owner.mutex);
 #if defined(__EMSCRIPTEN__)
@@ -266,7 +298,7 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
         return std::unexpected(std::move(checked.error()));
     if (desc.state.polygon != PolygonMode::Fill)
         return fail(ErrorCode::Unsupported, "WebGPU draws only filled polygons");
-    auto& owner = static_cast<WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<WebGpuDevice&>(*Backend::Access::get(device));
     if (!owner.isRenderable(desc.colorFormat))
         return fail(ErrorCode::Unsupported, "the WebGPU device cannot render to the color format of the pipeline");
     std::expected<Backend::WebGpuShaderModule, Error> vertex = createModule(owner, desc.vertex);
@@ -275,6 +307,16 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     std::expected<Backend::WebGpuShaderModule, Error> fragment = createModule(owner, desc.fragment);
     if (!fragment)
         return std::unexpected(std::move(fragment.error()));
+    std::expected<std::array<std::span<const BindingKind>, maxBindGroups>, Error> kinds = getGroupKinds(desc);
+    if (!kinds)
+        return std::unexpected(std::move(kinds.error()));
+    std::expected<BindLayouts, Error> layouts = owner.getBindLayouts(*kinds);
+    if (!layouts)
+        return std::unexpected(std::move(layouts.error()));
+    const bool pools = usesPools(getEntryBindings(*vertex, desc.vertex) | getEntryBindings(*fragment, desc.fragment));
+    std::expected<wgpu::PipelineLayout, Error> layout = owner.createPipelineLayout(false, {pools, *layouts});
+    if (!layout)
+        return std::unexpected(std::move(layout.error()));
     const bool usesDepth = desc.depthFormat != ImageFormat::Undefined;
     const wgpu::TextureFormat colorFormat = getWebGpuFormat(desc.colorFormat);
 
@@ -295,7 +337,7 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
         .stencilWriteMask = stencil.pass == StencilOp::Keep ? 0u : 0xffu,
     };
     wgpu::RenderPipelineDescriptor descriptor{
-        .layout = owner.renderLayout,
+        .layout = *layout,
         .primitive = {.topology = wgpu::PrimitiveTopology::TriangleList,
                       .frontFace = desc.state.frontFace == FrontFace::Clockwise ? wgpu::FrontFace::CW : wgpu::FrontFace::CCW,
                       .cullMode = getCullMode(desc.state.cull)},
@@ -306,6 +348,8 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     descriptor.vertex.entryPoint = getEntryPoint(desc.vertex);
     auto result = std::make_shared<WebGpuGraphicsPipeline>();
     setTarget(*result, desc);
+    result->pools = pools;
+    result->layouts = *layouts;
     result->compilation.device = owner.shared_from_this();
     std::lock_guard lock(owner.mutex);
 #if defined(__EMSCRIPTEN__)

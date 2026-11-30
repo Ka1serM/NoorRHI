@@ -5,5 +5,6 @@
 import NoorRHI;
 namespace NoorRHI {}
 #else
+#include "NoorRHI/Core/Bindings.h"
 #include "NoorRHI/Core/Types.h"
 #endif

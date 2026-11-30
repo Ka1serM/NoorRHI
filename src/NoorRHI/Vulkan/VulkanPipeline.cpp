@@ -10,6 +10,7 @@
 
 #include "NoorRHI/Device/Device.h"
 #include "NoorRHI/Pipelines/Pipeline.h"
+#include "NoorRHI/Shaders/SpirvModule.h"
 #include "NoorRHI/Vulkan/Vulkan.h"
 
 namespace NoorRHI {
@@ -172,9 +173,9 @@ std::vector<std::uint32_t> fixCallable(const std::span<const std::byte> code) {
         if (count == 0 || at + count > words.size())
             break;
         const auto op = static_cast<spv::Op>(words[at] & 0xffffu);
-        //! slangc counts the payload in space 0 and moves the bindless heap to the next set, so the descriptor sets go back to the bindless set 0.
+        //! slangc counts the payload as a space and moves the bindless heap to the next set, so the descriptor sets go back to the bindless set.
         if (op == spv::Op::OpDecorate && count == 4 && words[at + 2] == static_cast<std::uint32_t>(spv::Decoration::DescriptorSet))
-            words[at + 3] = 0;
+            words[at + 3] = Backend::bindlessSet;
         //! The NVIDIA driver faults on calls that stay calls in a callable shader, so every function may inline.
         if (op == spv::Op::OpFunction && count == 5)
             words[at + 3] &= ~static_cast<std::uint32_t>(spv::FunctionControlMask::DontInline);
@@ -262,16 +263,16 @@ VulkanGraphicsPipeline::~VulkanGraphicsPipeline() {
 
 namespace {
 
-std::expected<vk::Pipeline, Error> createComputePipeline(const VulkanDevice& owner, const Shader& shader) {
+std::expected<vk::Pipeline, Error> createComputePipeline(const VulkanDevice& owner, const Shader& shader, const vk::PipelineLayout layout) {
     std::expected<vk::UniqueShaderModule, Error> module = createShaderModule(owner, shader);
     if (!module)
         return std::unexpected(std::move(module.error()));
     const std::string entryPoint(shader.entryPoint);
     const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, **module, entryPoint.c_str());
-    return checkVulkan(owner.device->createComputePipeline(owner.getPipelineCache(true), {{}, stage, *owner.pipelineLayout}), "vkCreateComputePipelines");
+    return checkVulkan(owner.device->createComputePipeline(owner.getPipelineCache(true), {{}, stage, layout}), "vkCreateComputePipelines");
 }
 
-std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& owner, const GraphicsPipelineDesc& desc) {
+std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& owner, const GraphicsPipelineDesc& desc, const vk::PipelineLayout layout) {
     std::expected<vk::UniqueShaderModule, Error> vertex = createShaderModule(owner, desc.vertex);
     if (!vertex)
         return std::unexpected(std::move(vertex.error()));
@@ -321,9 +322,22 @@ std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& ow
         .setPDepthStencilState(&depth)
         .setPColorBlendState(&colorBlend)
         .setPDynamicState(&dynamic)
-        .setLayout(*owner.pipelineLayout)
+        .setLayout(layout)
         .setPNext(&rendering);
     return checkVulkan(owner.device->createGraphicsPipeline(owner.getPipelineCache(true), info), "vkCreateGraphicsPipelines");
+}
+
+template <class Pipeline>
+std::expected<void, Error> setLayouts(VulkanDevice& owner, Pipeline& pipeline, const std::array<std::span<const BindingKind>, maxBindGroups>& kinds) {
+    std::expected<BindLayouts, Error> layouts = owner.getBindLayouts(kinds);
+    if (!layouts)
+        return std::unexpected(std::move(layouts.error()));
+    std::expected<vk::PipelineLayout, Error> layout = owner.getPipelineLayout(*layouts);
+    if (!layout)
+        return std::unexpected(std::move(layout.error()));
+    pipeline.layouts = std::move(*layouts);
+    pipeline.layout = *layout;
+    return {};
 }
 
 template <class Pipeline, class Create>
@@ -347,16 +361,36 @@ std::expected<void, Error> prepareShader(NoorRHI::Device& device, const Shader&)
     return {};
 }
 
+std::expected<std::vector<std::byte>, Error> replaceModuleFunctions(const Shader& shader, const std::span<const std::string_view> names,
+                                                                   const std::span<const std::byte> donor) {
+    const std::span<const std::byte> code = shader.getCode(false, false);
+    const auto toWords = [](const std::span<const std::byte> bytes) {
+        return std::span(reinterpret_cast<const std::uint32_t*>(bytes.data()), bytes.size() / sizeof(std::uint32_t));
+    };
+    SpirvModule module;
+    if (std::expected<void, Error> read = module.read(toWords(code)); !read)
+        return std::unexpected(std::move(read.error()));
+    for (const std::string_view name : names)
+        if (std::expected<void, Error> replaced = module.replaceFunction(name, toWords(donor)); !replaced)
+            return std::unexpected(std::move(replaced.error()));
+    const std::vector<std::uint32_t> words = module.write();
+    const std::span<const std::byte> bytes = std::as_bytes(std::span(words));
+    return std::vector<std::byte>(bytes.begin(), bytes.end());
+}
+
 std::expected<std::shared_ptr<ComputePipeline>, Error> openComputePipeline(NoorRHI::Device& device, const Shader& shader, const bool background) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
     if (std::expected<void, Error> checked = checkShader(shader, ShaderStage::Compute); !checked)
         return std::unexpected(std::move(checked.error()));
-    auto& owner = static_cast<VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<VulkanDevice&>(*Backend::Access::get(device));
     auto result = std::make_shared<VulkanComputePipeline>();
     result->device = owner.shared_from_this();
     result->threadGroupSize = shader.threadGroupSize;
-    start(owner, *result, background, [shader](const VulkanDevice& compiler) { return createComputePipeline(compiler, shader); });
+    if (std::expected<void, Error> laid = setLayouts(owner, *result, shader.groups); !laid)
+        return std::unexpected(std::move(laid.error()));
+    start(owner, *result, background,
+          [shader, layout = result->layout](const VulkanDevice& compiler) { return createComputePipeline(compiler, shader, layout); });
     return result;
 }
 
@@ -365,11 +399,17 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
         return fail(ErrorCode::InvalidState, "the device is not open");
     if (std::expected<void, Error> checked = checkGraphicsPipelineDesc(desc); !checked)
         return std::unexpected(std::move(checked.error()));
-    auto& owner = static_cast<VulkanDevice&>(*device.getBackend());
+    std::expected<std::array<std::span<const BindingKind>, maxBindGroups>, Error> kinds = getGroupKinds(desc);
+    if (!kinds)
+        return std::unexpected(std::move(kinds.error()));
+    auto& owner = static_cast<VulkanDevice&>(*Backend::Access::get(device));
     auto result = std::make_shared<VulkanGraphicsPipeline>();
     result->device = owner.shared_from_this();
     setTarget(*result, desc);
-    start(owner, *result, background, [desc](const VulkanDevice& compiler) { return createGraphicsPipeline(compiler, desc); });
+    if (std::expected<void, Error> laid = setLayouts(owner, *result, *kinds); !laid)
+        return std::unexpected(std::move(laid.error()));
+    start(owner, *result, background,
+          [desc, layout = result->layout](const VulkanDevice& compiler) { return createGraphicsPipeline(compiler, desc, layout); });
     return result;
 }
 

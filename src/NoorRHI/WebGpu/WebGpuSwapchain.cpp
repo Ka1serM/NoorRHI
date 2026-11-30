@@ -259,7 +259,7 @@ namespace NoorRHI {
 std::expected<void, Error> Swapchain::open(Device& device, SurfaceProvider& provider, const SwapchainDesc& desc) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::WebGpuDevice&>(*Backend::Access::get(device));
     if (!owner.presentation)
         return fail(ErrorCode::InvalidState, "a swapchain needs a device opened with DeviceConfig::presentation");
     std::expected<wgpu::Surface, Error> surface = Backend::createSurface(owner, provider.getSurfaceSource());

@@ -84,7 +84,7 @@ private:
 }
 
 int main() {
-    requestWebGpu([](std::expected<void, Error> ready) {
+    requestDevice({}, [](std::expected<void, Error> ready) {
         if (!ready)
             return report(ready.error());
         static Raymarcher raymarcher;

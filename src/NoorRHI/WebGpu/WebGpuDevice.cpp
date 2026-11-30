@@ -2,6 +2,7 @@
 #include <atomic>
 #include <bit>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <utility>
@@ -354,6 +355,14 @@ bool WebGpuDevice::isRenderable(const ImageFormat format) const {
     }
 }
 
+bool WebGpuDevice::isFilterable(const ImageFormat format) const {
+    const FormatInfo info = getFormatInfo(format);
+    if (info.integer || info.depth)
+        return false;
+    const bool float32 = format == ImageFormat::R32Float || format == ImageFormat::Rg32Float || format == ImageFormat::Rgba32Float;
+    return !float32 || float32Filterable;
+}
+
 std::string toString(const wgpu::StringView text) {
     if (!text.data)
         return {};
@@ -440,7 +449,7 @@ std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const st
 #if defined(__EMSCRIPTEN__)
     const WebGpuGrant& grant = getGrant();
     if (!grant.device)
-        return fail(ErrorCode::InvalidState, "a web page opens a device only after requestWebGpu reports the GPU ready");
+        return fail(ErrorCode::InvalidState, "a web page opens a device only after requestDevice reports the GPU ready");
     instance = grant.instance;
     adapter = grant.adapter;
 #else
@@ -483,7 +492,6 @@ std::expected<void, Error> WebGpuDevice::createAdapter([[maybe_unused]] const st
 #endif
     wgpu::AdapterInfo adapterInfo;
     adapter.GetInfo(&adapterInfo);
-    info.api = GraphicsApi::WebGpu;
     info.name = toString(adapterInfo.description).empty() ? toString(adapterInfo.device) : toString(adapterInfo.description);
     info.vendorId = adapterInfo.vendorID;
     info.deviceId = adapterInfo.deviceID;
@@ -495,7 +503,7 @@ std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config
 #if defined(__EMSCRIPTEN__)
     WebGpuGrant& grant = getGrant();
     if (grant.needs != config.needs)
-        return fail(ErrorCode::InvalidArgument, "the device opens with other needs than the page gave requestWebGpu");
+        return fail(ErrorCode::InvalidArgument, "the device opens with other needs than the page gave requestDevice");
     device = grant.device;
     grant.owner = weak_from_this();
 #else
@@ -563,13 +571,16 @@ std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config
 }
 
 std::expected<void, Error> WebGpuDevice::createLayouts() {
-    std::vector<wgpu::BindGroupLayoutEntry> computeEntries{makeBufferEntry(heapBinding, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage),
-                                                           makeBufferEntry(atomicBinding, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage)};
-    appendSharedEntries(computeEntries, sampledRanges, wgpu::ShaderStage::Compute);
+    std::vector<wgpu::BindGroupLayoutEntry> plainComputeEntries{makeBufferEntry(heapBinding, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage),
+                                                                makeBufferEntry(atomicBinding, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage)};
     for (std::uint32_t index = 0; storageImages && index < storagePoolBindings.count; ++index)
-        computeEntries.push_back(makeStorageEntry(storagePoolBindings.first + index, storageFormats[index]));
-    std::vector<wgpu::BindGroupLayoutEntry> renderEntries{makeBufferEntry(heapReadBinding, renderStages, wgpu::BufferBindingType::ReadOnlyStorage),
-                                                          makeBufferEntry(atomicBinding, wgpu::ShaderStage::Fragment, wgpu::BufferBindingType::Storage)};
+        plainComputeEntries.push_back(makeStorageEntry(storagePoolBindings.first + index, storageFormats[index]));
+    std::vector<wgpu::BindGroupLayoutEntry> computeEntries = plainComputeEntries;
+    appendSharedEntries(computeEntries, sampledRanges, wgpu::ShaderStage::Compute);
+    const std::vector<wgpu::BindGroupLayoutEntry> plainRenderEntries{
+        makeBufferEntry(heapReadBinding, renderStages, wgpu::BufferBindingType::ReadOnlyStorage),
+        makeBufferEntry(atomicBinding, wgpu::ShaderStage::Fragment, wgpu::BufferBindingType::Storage)};
+    std::vector<wgpu::BindGroupLayoutEntry> renderEntries = plainRenderEntries;
     appendSharedEntries(renderEntries, sampledRanges, renderStages);
     wgpu::BindGroupLayoutEntry argumentEntry =
         makeBufferEntry(argumentBinding, wgpu::ShaderStage::Compute | renderStages, wgpu::BufferBindingType::ReadOnlyStorage);
@@ -588,6 +599,14 @@ std::expected<void, Error> WebGpuDevice::createLayouts() {
     const std::array renderGroups{renderGroupLayout, argumentGroupLayout};
     const wgpu::PipelineLayoutDescriptor renderLayoutDescriptor{.bindGroupLayoutCount = renderGroups.size(), .bindGroupLayouts = renderGroups.data()};
     renderLayout = device.CreatePipelineLayout(&renderLayoutDescriptor);
+    const wgpu::BindGroupLayoutDescriptor plainComputeDescriptor{.entryCount = plainComputeEntries.size(), .entries = plainComputeEntries.data()};
+    plainComputeGroupLayout = device.CreateBindGroupLayout(&plainComputeDescriptor);
+    const wgpu::BindGroupLayoutDescriptor plainRenderDescriptor{.entryCount = plainRenderEntries.size(), .entries = plainRenderEntries.data()};
+    plainRenderGroupLayout = device.CreateBindGroupLayout(&plainRenderDescriptor);
+    const wgpu::BindGroupLayoutDescriptor emptyDescriptor{};
+    emptyGroupLayout = device.CreateBindGroupLayout(&emptyDescriptor);
+    const wgpu::BindGroupDescriptor emptyGroupDescriptor{.layout = emptyGroupLayout};
+    emptyGroup = device.CreateBindGroup(&emptyGroupDescriptor);
 
     std::array blitEntries{makeTextureEntry(0, wgpu::ShaderStage::Fragment, wgpu::TextureSampleType::Float), makeSamplerEntry(1, wgpu::ShaderStage::Fragment),
                            makeBufferEntry(2, wgpu::ShaderStage::Fragment, wgpu::BufferBindingType::Uniform)};
@@ -781,24 +800,106 @@ void WebGpuDevice::updateBindGroups() {
         }
     shared.push_back({.binding = samplerBinding, .sampler = sampler});
 
-    std::vector<wgpu::BindGroupEntry> computeEntries{{.binding = heapBinding, .buffer = heaps[0].buffer},
-                                                     {.binding = atomicBinding, .buffer = heaps[1].buffer}};
-    computeEntries.insert(computeEntries.end(), shared.begin(), shared.end());
+    std::vector<wgpu::BindGroupEntry> plainComputeEntries{{.binding = heapBinding, .buffer = heaps[0].buffer},
+                                                          {.binding = atomicBinding, .buffer = heaps[1].buffer}};
     for (std::uint32_t index = 0; storageImages && index < storagePoolBindings.count; ++index)
-        computeEntries.push_back(
+        plainComputeEntries.push_back(
             {.binding = storagePoolBindings.first + index, .textureView = storagePools[index].view ? storagePools[index].view : emptyStorage[index]});
-    std::vector<wgpu::BindGroupEntry> renderEntries{{.binding = heapReadBinding, .buffer = heaps[0].buffer},
-                                                    {.binding = atomicBinding, .buffer = heaps[1].buffer}};
+    std::vector<wgpu::BindGroupEntry> computeEntries = plainComputeEntries;
+    computeEntries.insert(computeEntries.end(), shared.begin(), shared.end());
+    const std::vector<wgpu::BindGroupEntry> plainRenderEntries{{.binding = heapReadBinding, .buffer = heaps[0].buffer},
+                                                               {.binding = atomicBinding, .buffer = heaps[1].buffer}};
+    std::vector<wgpu::BindGroupEntry> renderEntries = plainRenderEntries;
     renderEntries.insert(renderEntries.end(), shared.begin(), shared.end());
 
     const wgpu::BindGroupDescriptor computeDescriptor{.layout = computeGroupLayout, .entryCount = computeEntries.size(), .entries = computeEntries.data()};
     computeGroup = device.CreateBindGroup(&computeDescriptor);
     const wgpu::BindGroupDescriptor renderDescriptor{.layout = renderGroupLayout, .entryCount = renderEntries.size(), .entries = renderEntries.data()};
     renderGroup = device.CreateBindGroup(&renderDescriptor);
+    const wgpu::BindGroupDescriptor plainComputeDescriptor{
+        .layout = plainComputeGroupLayout, .entryCount = plainComputeEntries.size(), .entries = plainComputeEntries.data()};
+    plainComputeGroup = device.CreateBindGroup(&plainComputeDescriptor);
+    const wgpu::BindGroupDescriptor plainRenderDescriptor{
+        .layout = plainRenderGroupLayout, .entryCount = plainRenderEntries.size(), .entries = plainRenderEntries.data()};
+    plainRenderGroup = device.CreateBindGroup(&plainRenderDescriptor);
     const wgpu::BindGroupEntry argumentEntry{.binding = argumentBinding, .buffer = argumentBuffer, .size = argumentWindowBytes};
     const wgpu::BindGroupDescriptor argumentDescriptor{.layout = argumentGroupLayout, .entryCount = 1, .entries = &argumentEntry};
     argumentGroup = device.CreateBindGroup(&argumentDescriptor);
     groupVersion = version;
+}
+
+std::expected<std::shared_ptr<const WebGpuBindLayout>, Error> WebGpuDevice::getBindLayout(const std::span<const BindingKind> kinds) {
+    std::vector<BindingKind> key(kinds.begin(), kinds.end());
+    std::lock_guard lock(mutex);
+    if (const auto found = bindLayouts.find(key); found != bindLayouts.end())
+        return found->second;
+    constexpr wgpu::ShaderStage stages = wgpu::ShaderStage::Compute | renderStages;
+    std::vector<wgpu::BindGroupLayoutEntry> entries;
+    for (std::uint32_t binding = 0; binding < kinds.size(); ++binding) {
+        if (kinds[binding] == BindingKind::Sampler) {
+            entries.push_back(makeSamplerEntry(binding, stages));
+            continue;
+        }
+        const wgpu::TextureSampleType type = kinds[binding] == BindingKind::Texture       ? wgpu::TextureSampleType::Float
+                                             : kinds[binding] == BindingKind::UintTexture ? wgpu::TextureSampleType::Uint
+                                                                                          : wgpu::TextureSampleType::UnfilterableFloat;
+        wgpu::BindGroupLayoutEntry entry = makeTextureEntry(binding, stages, type);
+        entry.texture.viewDimension = wgpu::TextureViewDimension::e2D;
+        entries.push_back(entry);
+    }
+    auto layout = std::make_shared<WebGpuBindLayout>();
+    layout->kinds = std::move(key);
+    const wgpu::BindGroupLayoutDescriptor descriptor{.entryCount = entries.size(), .entries = entries.data()};
+    pushErrorScope();
+    layout->layout = device.CreateBindGroupLayout(&descriptor);
+    if (std::expected<void, Error> created = popErrorScope("creating a WebGPU bind group layout"); !created)
+        return std::unexpected(std::move(created.error()));
+    return bindLayouts.emplace(layout->kinds, std::move(layout)).first->second;
+}
+
+std::expected<BindLayouts, Error> WebGpuDevice::getBindLayouts(const std::array<std::span<const BindingKind>, maxBindGroups>& kinds) {
+    BindLayouts layouts;
+    for (std::size_t index = 0; index < kinds.size(); ++index) {
+        if (kinds[index].empty())
+            continue;
+        std::expected<std::shared_ptr<const WebGpuBindLayout>, Error> layout = getBindLayout(kinds[index]);
+        if (!layout)
+            return std::unexpected(std::move(layout.error()));
+        layouts[index] = std::move(*layout);
+    }
+    return layouts;
+}
+
+std::expected<wgpu::PipelineLayout, Error> WebGpuDevice::createPipelineLayout(const bool compute, const GroupLayout& layout) {
+    std::lock_guard lock(mutex);
+    const bool user = std::ranges::any_of(layout.groups, [](const std::shared_ptr<const BindLayout>& group) { return group != nullptr; });
+    if (!user && layout.pools)
+        return compute ? computeLayout : renderLayout;
+    std::uint32_t textures = 0;
+    std::uint32_t samplers = 0;
+    for (const std::shared_ptr<const BindLayout>& group : layout.groups)
+        for (const BindingKind kind : group ? group->kinds : std::vector<BindingKind>{})
+            ++(kind == BindingKind::Sampler ? samplers : textures);
+    for (const PoolBindings& range : sampledRanges)
+        textures += layout.pools ? range.count : 0;
+    samplers += layout.pools ? 1 : 0;
+    if (textures > limits.maxSampledTexturesPerShaderStage || samplers > limits.maxSamplersPerShaderStage)
+        return fail(ErrorCode::Unsupported, std::format("the shaders sample {} textures with {} samplers through handles and bind groups, and a stage of this "
+                                                        "WebGPU device has {} textures and {} samplers",
+                                                        textures, samplers, limits.maxSampledTexturesPerShaderStage, limits.maxSamplersPerShaderStage));
+    const wgpu::BindGroupLayout& pools = compute ? computeGroupLayout : renderGroupLayout;
+    const wgpu::BindGroupLayout& plain = compute ? plainComputeGroupLayout : plainRenderGroupLayout;
+    std::vector<wgpu::BindGroupLayout> groups{layout.pools ? pools : plain, argumentGroupLayout};
+    for (std::size_t index = 0; user && index < layout.groups.size(); ++index)
+        groups.push_back(layout.groups[index] ? static_cast<const WebGpuBindLayout&>(*layout.groups[index]).layout : emptyGroupLayout);
+    while (groups.size() > 2 && groups.back().Get() == emptyGroupLayout.Get())
+        groups.pop_back();
+    const wgpu::PipelineLayoutDescriptor descriptor{.bindGroupLayoutCount = groups.size(), .bindGroupLayouts = groups.data()};
+    pushErrorScope();
+    wgpu::PipelineLayout created = device.CreatePipelineLayout(&descriptor);
+    if (std::expected<void, Error> checked = popErrorScope("creating a WebGPU pipeline layout"); !checked)
+        return std::unexpected(std::move(checked.error()));
+    return created;
 }
 
 std::expected<wgpu::RenderPipeline, Error> WebGpuDevice::getBlitPipeline(const wgpu::TextureFormat format) {
@@ -1081,7 +1182,7 @@ std::expected<void, Error> WebGpuDevice::waitIdle() {
 std::expected<std::shared_ptr<Readback>, Error> openReadback(NoorRHI::Device& device, const std::size_t bytes) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<WebGpuDevice&>(*device.getBackend());
+    auto& owner = static_cast<WebGpuDevice&>(*Backend::Access::get(device));
     auto result = std::make_shared<WebGpuReadback>();
     result->device = owner.shared_from_this();
     result->size = bytes;
@@ -1124,7 +1225,7 @@ namespace NoorRHI {
 //! A browser without WebGPU still creates the instance and fails only inside requestAdapter.
 EM_JS(bool, hasNavigatorGpu, (), { return !!navigator.gpu; });
 
-void requestWebGpu(const DeviceNeeds& needs, std::function<void(std::expected<void, Error>)> ready) {
+void requestDevice(const DeviceNeeds& needs, std::function<void(std::expected<void, Error>)> ready) {
     Backend::WebGpuGrant& grant = Backend::getGrant();
     grant.needs = needs;
     grant.instance = wgpu::CreateInstance();
@@ -1157,6 +1258,11 @@ void requestWebGpu(const DeviceNeeds& needs, std::function<void(std::expected<vo
                     ready({});
                 });
         });
+}
+#else
+void requestDevice(const DeviceNeeds&, std::function<void(std::expected<void, Error>)> ready) {
+    const std::function<void(std::expected<void, Error>)> done = std::move(ready);
+    done({});
 }
 #endif
 

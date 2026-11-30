@@ -338,7 +338,7 @@ namespace NoorRHI {
 std::expected<void, Error> Swapchain::open(Device& device, SurfaceProvider& provider, const SwapchainDesc& desc) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
     if (!owner.presentation)
         return fail(ErrorCode::InvalidState, "a swapchain needs a device opened with DeviceConfig::presentation");
     const std::uintptr_t raw = provider.createSurface(reinterpret_cast<std::uintptr_t>(static_cast<VkInstance>(*owner.instance)));

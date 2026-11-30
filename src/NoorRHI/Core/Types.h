@@ -6,8 +6,6 @@
 
 namespace NoorRHI {
 
-enum class GraphicsApi : std::uint8_t { Vulkan, WebGpu };
-
 using uint = std::uint32_t;
 
 //! The GPU reads this as two 32-bit words, so it has the same layout on the CPU, on Vulkan and on WebGPU.

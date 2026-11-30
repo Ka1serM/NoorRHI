@@ -130,7 +130,7 @@ struct Backend::SoftwareBuildKernels {
 namespace {
 
 std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> getBuildKernels(Device& device) {
-    Backend::Device& owner = *device.getBackend();
+    Backend::Device& owner = *Backend::Access::get(device);
     std::lock_guard lock(owner.softwareBuildMutex);
     if (std::shared_ptr<const Backend::SoftwareBuildKernels> existing = owner.softwareBuildKernels.lock())
         return existing;
@@ -423,7 +423,7 @@ struct SoftwareRayTracingPipeline final : Backend::RayTracingPipeline {
         const ComputePipeline& kernel = program->raygenKernels[static_cast<std::size_t>(found - program->raygenNames.begin())];
         if (!list.check(kernel.isReady(), ErrorCode::InvalidState, "the ray tracing pipeline is still compiling or failed to compile"))
             return;
-        list.dispatch(*kernel.getBackend(), {groups(size.x, raygenGroupSize.x), groups(size.y, raygenGroupSize.y), groups(size.z, raygenGroupSize.z)}, bytes);
+        list.dispatch(*Backend::Access::get(kernel), {groups(size.x, raygenGroupSize.x), groups(size.y, raygenGroupSize.y), groups(size.z, raygenGroupSize.z)}, bytes);
     }
 
     Backend::RayTracingPipelineResult relink(const std::span<const std::uint32_t> selected) const override;

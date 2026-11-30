@@ -1,7 +1,7 @@
 # NoorRHI
 
 A small C++23 GPU API with a Vulkan backend and a WebGPU backend. The same app code runs on the desktop and in the
-browser. Shaders are written in Slang and use pointers and bindless handles.
+browser. Shaders are written in Slang and use pointers, bind groups and bindless handles.
 
 ```cpp
 // shaders/Scale.h, included by C++ and by Slang
@@ -49,6 +49,52 @@ include(external/NoorRHI/cmake/NoorRHIShaders.cmake)
 noorrhi_add_shaders(AppShaders shaders/Scale.slang)
 target_link_libraries(app PRIVATE AppShaders)
 ```
+
+## Textures
+
+A shader reads textures through bind groups or through bindless handles. Both work on both backends, and one list can
+use both.
+
+Bind groups are the fast path on WebGPU and on phones. Write the group as a struct of `Texture`, `UintTexture`,
+`DepthTexture` and `TextureSampler` fields in a header that C++ and Slang include. A Slang module declares at most two
+groups as `ParameterBlock`s, in the order of their indices. Open the images with `ImageUsage::Sampled`.
+
+```cpp
+// shaders/Blur.h
+#include "NoorRHI/Shaders/ShaderTypes.h"
+namespace Blur {
+using namespace NoorRHI;
+struct Source { Texture color; TextureSampler sampler; };
+struct Arguments { float2 direction; };
+}
+```
+
+```slang
+// shaders/Blur.slang
+#include "Blur.h"
+ParameterBlock<Blur::Source> source;
+[shader("fragment")]
+float4 fragMain(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target0 {
+    const Blur::Arguments arguments = rootArguments<Blur::Arguments>();
+    return source.color.Sample(source.sampler, uv + arguments.direction);
+}
+```
+
+```cpp
+BindGroup source;
+if (!source.open(device, Blur::Source{image, sampler}))
+    return 1;
+list.setBindGroup(0, source);
+list.draw(pipeline, 3, 1, Blur::Arguments{{1.0f / width, 0.0f}});
+```
+
+A group stays bound for the next draws and dispatches of the list. A draw fails when its pipeline needs a group that is
+not bound or that has another layout.
+
+Bindless handles suit large sets of textures that a shader picks at run time. Open the image with
+`ImageUsage::Bindless` and put `image.getSampledHandle()` and `sampler.getHandle()` in the arguments. On WebGPU the
+handles go through texture pools, so they cost more than bind groups, and a stage of a browser has 16 sampled textures
+for the pools and the groups together.
 
 ## Synchronization
 

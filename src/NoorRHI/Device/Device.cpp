@@ -14,9 +14,9 @@ const DeviceInfo& Device::getInfo() const {
 
 std::expected<Token, Error> Device::submit(CommandList&& list, const std::span<const Token> waits) {
     const CommandList consumed = std::move(list);
-    if (!backend || !consumed.getBackend())
+    if (!backend || !Backend::Access::get(consumed))
         return fail(ErrorCode::InvalidState, "submit needs an open device and command list");
-    return backend->submit(*consumed.getBackend(), waits);
+    return backend->submit(*Backend::Access::get(consumed), waits);
 }
 
 std::expected<void, Error> Device::wait(const Token token) {

@@ -11,7 +11,7 @@ CommandList::CommandList(Device& device, const Queue queue) {
     if (!device)
         return;
     auto list = std::make_unique<Backend::WebGpuCommandList>();
-    list->device = static_cast<Backend::WebGpuDevice&>(*device.getBackend()).shared_from_this();
+    list->device = static_cast<Backend::WebGpuDevice&>(*Backend::Access::get(device)).shared_from_this();
     list->id = list->device->openList();
     list->queue = queue;
     backend = std::move(list);
@@ -25,14 +25,6 @@ WebGpuCommandList::~WebGpuCommandList() {
 }
 
 namespace {
-
-bool isFilterable(const WebGpuDevice& device, const ImageFormat format) {
-    const FormatInfo info = getFormatInfo(format);
-    if (info.integer || info.depth)
-        return false;
-    const bool float32 = format == ImageFormat::R32Float || format == ImageFormat::Rg32Float || format == ImageFormat::Rgba32Float;
-    return !float32 || device.float32Filterable;
-}
 
 std::shared_ptr<WebGpuImage> getImage(const Image& image) {
     return const_cast<WebGpuImage&>(static_cast<const WebGpuImage&>(image)).shared_from_this();
@@ -69,10 +61,14 @@ std::uint32_t WebGpuCommandList::place(const std::span<const std::byte> data) {
 }
 
 void WebGpuCommandList::dispatch(const ComputePipeline& pipeline, const DispatchSize groups, const std::span<const std::byte> data) {
+    if (!checkGroups(pipeline.layouts))
+        return;
     commands.emplace_back(DispatchCommand{static_cast<const WebGpuComputePipeline&>(pipeline).shared_from_this(), groups, 0, place(data)});
 }
 
 void WebGpuCommandList::dispatchIndirect(const ComputePipeline& pipeline, const std::uint64_t groups, const std::span<const std::byte> data) {
+    if (!checkGroups(pipeline.layouts))
+        return;
     if (!check(groups % 4 == 0 && groups >= heapReservedBytes && groups <= addressOffsetMask, ErrorCode::InvalidArgument,
                "the indirect arguments are not in a buffer of this device"))
         return;
@@ -90,11 +86,11 @@ void WebGpuCommandList::endConcurrent() {
 
 void WebGpuCommandList::beginRender(const RenderTarget& target) {
     BeginRenderCommand begin;
-    begin.color = getImage(*target.color->getBackend());
+    begin.color = getImage(*Backend::Access::get(*target.color));
     if (target.depth)
-        begin.depth = getImage(*target.depth->getBackend());
+        begin.depth = getImage(*Backend::Access::get(*target.depth));
     if (target.resolve)
-        begin.resolve = getImage(*target.resolve->getBackend());
+        begin.resolve = getImage(*Backend::Access::get(*target.resolve));
     begin.clear = target.clear;
     begin.clearColor = target.clearColor;
     begin.clearDepth = target.clearDepth;
@@ -107,7 +103,7 @@ void WebGpuCommandList::endRender(const RenderEnd& end) {
     //! The pass replays at submit, so its start still takes the resolve image and the store operations.
     auto& begin = std::get<BeginRenderCommand>(commands[renderBegin]);
     if (end.resolve)
-        begin.resolve = getImage(*end.resolve->getBackend());
+        begin.resolve = getImage(*Backend::Access::get(*end.resolve));
     begin.keepColor = end.keepColor;
     begin.keepDepth = end.keepDepth;
     commands.emplace_back(EndRenderCommand{});
@@ -123,6 +119,8 @@ void WebGpuCommandList::setStencilReference(const std::uint32_t reference) {
 
 void WebGpuCommandList::draw(const GraphicsPipeline& pipeline, const std::uint32_t vertexCount, const std::uint32_t instanceCount,
                              const std::span<const std::byte> data) {
+    if (!checkGroups(pipeline.layouts))
+        return;
     commands.emplace_back(DrawCommand{.pipeline = static_cast<const WebGpuGraphicsPipeline&>(pipeline).shared_from_this(),
                                       .elementCount = vertexCount,
                                       .instanceCount = instanceCount,
@@ -131,6 +129,8 @@ void WebGpuCommandList::draw(const GraphicsPipeline& pipeline, const std::uint32
 
 void WebGpuCommandList::drawIndexed(const GraphicsPipeline& pipeline, const std::uint64_t indices, const std::uint32_t indexCount,
                                     const std::uint32_t instanceCount, const std::span<const std::byte> data) {
+    if (!checkGroups(pipeline.layouts))
+        return;
     if (!check(isPlain(indices), ErrorCode::InvalidArgument, "on WebGPU the indices of a draw are in a plain buffer of this device"))
         return;
     commands.emplace_back(DrawCommand{.pipeline = static_cast<const WebGpuGraphicsPipeline&>(pipeline).shared_from_this(),
@@ -143,6 +143,8 @@ void WebGpuCommandList::drawIndexed(const GraphicsPipeline& pipeline, const std:
 //! A render pass reads draws only from the plain heap, so a draw with a count copies its draws there before the pass and zeroes the instances past the count.
 void WebGpuCommandList::drawIndirect(const GraphicsPipeline& pipeline, const IndirectDraw& draw, const std::span<const std::byte> data) {
     constexpr std::uint32_t maxCountedDraws = 65535u * 64u;
+    if (!checkGroups(pipeline.layouts))
+        return;
     if (!check(device->indirectDraws, ErrorCode::Unsupported, "indirect draws need a device that opens with DeviceNeeds::indirectDraws"))
         return;
     if (!check(draw.indices == 0 || isPlain(draw.indices), ErrorCode::InvalidArgument, "on WebGPU the indices of a draw are in a plain buffer of this device"))
@@ -179,7 +181,7 @@ void WebGpuCommandList::copy(const Image& source, const Image& destination, cons
     std::shared_ptr<WebGpuImage> to = getImage(destination);
     const bool direct = sourceRegion.width == to->width && sourceRegion.height == to->height && from->format == to->format;
     if (!direct
-        && !check(isFilterable(*device, from->format) && device->isRenderable(to->format), ErrorCode::Unsupported,
+        && !check(device->isFilterable(from->format) && device->isRenderable(to->format), ErrorCode::Unsupported,
                   "a scaled WebGPU copy needs a filterable source format and a renderable destination format"))
         return;
     commands.emplace_back(CopyCommand{std::move(from), std::move(to), sourceRegion});
@@ -259,6 +261,10 @@ void WebGpuCommandList::popLabel() {
     commands.emplace_back(LabelCommand{{}, true});
 }
 
+void WebGpuCommandList::bindGroup(const std::uint32_t index) {
+    commands.emplace_back(BindGroupCommand{index, std::static_pointer_cast<const WebGpuBindGroup>(groups[index])});
+}
+
 namespace {
 
 const BindingSet allBindings = BindingSet().set();
@@ -279,16 +285,38 @@ struct Replayer {
     bool concurrent = false;
     const void* boundPipeline = nullptr;
     std::uint32_t boundRoot = ~0u;
+    const void* boundPools = nullptr;
+    std::array<std::shared_ptr<const WebGpuBindGroup>, maxBindGroups> groups;
+    std::array<const void*, maxBindGroups> boundGroups{};
     std::uint64_t boundIndices = 0;
     wgpu::BindGroup countGroup;
 
+    template <class Pass>
+    void bindPools(Pass& pass, const wgpu::BindGroup& group) {
+        if (boundPools == group.Get())
+            return;
+        boundPools = group.Get();
+        pass.SetBindGroup(0, group);
+    }
+
+    //! Group 0 holds the pools, group 1 the arguments and groups 2 and 3 the bind groups of the list.
     template <class Pass, class Pipeline>
-    void bind(Pass& pass, const Pipeline& pipeline, const std::uint32_t offset) {
-        if (boundPipeline != pipeline.Get()) {
-            boundPipeline = pipeline.Get();
-            pass.SetPipeline(pipeline);
+    void bind(Pass& pass, const Pipeline& pipeline, const wgpu::BindGroup& pools, const wgpu::BindGroup& plain, const std::uint32_t offset) {
+        bindPools(pass, pipeline.pools ? pools : plain);
+        if (boundPipeline != pipeline.pipeline.Get()) {
+            boundPipeline = pipeline.pipeline.Get();
+            pass.SetPipeline(pipeline.pipeline);
         }
         bindArguments(pass, offset);
+        const auto last = std::ranges::find_last_if(pipeline.layouts, [](const std::shared_ptr<const BindLayout>& layout) { return layout != nullptr; });
+        const auto count = static_cast<std::size_t>(last.begin() == pipeline.layouts.end() ? 0 : last.begin() - pipeline.layouts.begin() + 1);
+        for (std::size_t index = 0; index < count; ++index) {
+            const wgpu::BindGroup& group = pipeline.layouts[index] ? groups[index]->group : device.emptyGroup;
+            if (boundGroups[index] == group.Get())
+                continue;
+            boundGroups[index] = group.Get();
+            pass.SetBindGroup(static_cast<std::uint32_t>(argumentGroup + 1 + index), group);
+        }
     }
 
     template <class Pass>
@@ -302,13 +330,14 @@ struct Replayer {
     void forgetBindings() {
         boundPipeline = nullptr;
         boundRoot = ~0u;
+        boundPools = nullptr;
+        boundGroups = {};
     }
 
     void beginCompute() {
         if (compute)
             return;
         compute = encoder.BeginComputePass();
-        compute.SetBindGroup(0, device.computeGroup);
         forgetBindings();
     }
 
@@ -342,7 +371,7 @@ struct Replayer {
             encoder.CopyBufferToBuffer(device.heaps[0].buffer, command.indirect, device.indirect, indirectSlot, 12);
         }
         beginCompute();
-        bind(compute, command.pipeline->pipeline, command.root);
+        bind(compute, *command.pipeline, device.computeGroup, device.plainComputeGroup, command.root);
         if (command.indirect != 0) {
             compute.DispatchWorkgroupsIndirect(device.indirect, indirectSlot);
             indirectSlot += indirectSlotBytes;
@@ -419,7 +448,6 @@ struct Replayer {
                                                     .depthStencilAttachment = command.depth ? &depthAttachment : nullptr,
                                                     .timestampWrites = query ? &timestamps : nullptr};
         render = encoder.BeginRenderPass(&descriptor);
-        render.SetBindGroup(0, device.renderGroup);
         forgetBindings();
         boundIndices = 0;
         render.SetViewport(0, 0, static_cast<float>(command.color->width), static_cast<float>(command.color->height), 0, 1);
@@ -455,7 +483,7 @@ struct Replayer {
     }
 
     std::expected<void, Error> operator()(const DrawCommand& command) {
-        bind(render, command.pipeline->pipeline, command.root);
+        bind(render, *command.pipeline, device.renderGroup, device.plainRenderGroup, command.root);
         if (command.indices != 0 && command.indices != boundIndices) {
             render.SetIndexBuffer(device.heaps[0].buffer, wgpu::IndexFormat::Uint32, command.indices);
             boundIndices = command.indices;
@@ -541,8 +569,7 @@ struct Replayer {
     std::expected<void, Error> operator()(const BufferCopyCommand& command) {
         endCompute();
         const WebGpuImage& to = *command.destination;
-        const std::uint32_t levels = to.sampled.binding != 0 ? to.sampled.levels : to.mipLevels;
-        if (command.level >= levels)
+        if (command.level >= to.mipLevels)
             return {};
         const FormatInfo info = getFormatInfo(to.format);
         const std::uint32_t width = std::max(to.width >> command.level, 1u);
@@ -553,8 +580,10 @@ struct Replayer {
             .layout = {.offset = command.address & addressOffsetMask, .bytesPerRow = getCopyRowPitch(to.format, width), .rowsPerImage = rows},
             .buffer = device.getBuffer(command.address)};
         const wgpu::Extent3D extent{columns * info.blockExtent, rows * info.blockExtent, 1};
-        std::vector<TextureRegion> regions{device.getPrimary(to)};
-        if (to.isShadowed())
+        std::vector<TextureRegion> regions;
+        if (command.level < to.getPrimaryLevels())
+            regions.push_back(device.getPrimary(to));
+        if (to.isShadowed() && command.level < to.sampled.levels)
             regions.push_back(device.getSampled(to));
         for (const TextureRegion& region : regions) {
             const wgpu::TexelCopyTextureInfo target{
@@ -576,8 +605,14 @@ struct Replayer {
         return {};
     }
 
+    std::expected<void, Error> operator()(const BindGroupCommand& command) {
+        groups[command.index] = command.group;
+        return {};
+    }
+
     std::expected<void, Error> operator()(const PatchCommand& command) {
         beginCompute();
+        bindPools(compute, device.computeGroup);
         if (boundPipeline != device.patchPipeline.Get()) {
             boundPipeline = device.patchPipeline.Get();
             compute.SetPipeline(device.patchPipeline);

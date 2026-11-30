@@ -15,6 +15,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct Image;
 }
 
@@ -41,14 +42,15 @@ public:
     TextureHandle getSampledHandle() const { return sampledHandle; }
     StorageTextureHandle getStorageHandle() const { return storageHandle; }
     std::size_t getByteSize() const { return getImageByteSize(format, width, height, mipLevels); }
-    Backend::Image* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
+    bool operator==(const Image& other) const { return backend == other.backend; }
 
     [[nodiscard]] std::expected<void, Error> upload(std::span<const std::byte> pixels);
     [[nodiscard]] std::expected<void, Error> download(std::span<std::byte> destination) const;
     [[nodiscard]] std::expected<void, Error> download(std::span<std::byte> destination, Rect region) const;
 
 private:
+    friend struct Backend::Access;
     friend class Swapchain;
 
     std::shared_ptr<Backend::Image> backend;

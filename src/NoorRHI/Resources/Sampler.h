@@ -11,6 +11,7 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct Sampler;
 }
 
@@ -33,6 +34,7 @@ public:
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::shared_ptr<Backend::Sampler> backend;
     SamplerHandle handle;
 };

@@ -33,6 +33,7 @@ inline constexpr std::size_t maxUploadBytes = std::size_t{128} << 20;
 inline constexpr std::uint32_t samplerBinding = 0;
 inline constexpr std::uint32_t sampledImageBinding = 2;
 inline constexpr std::uint32_t storageImageBinding = 3;
+inline constexpr std::uint32_t bindlessSet = maxBindGroups;
 
 #if defined(_WIN32)
 //! Windows shares memory and semaphores as NT handles, other systems as file descriptors.
@@ -198,6 +199,10 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     std::expected<Token, Error> execute(const std::function<void(VulkanCommandList&)>& record);
     std::expected<void, Error> download(std::span<std::byte> destination, const std::function<void(vk::CommandBuffer, const Allocation&)>& record);
     std::expected<void, Error> limitUploads(Token token, std::size_t bytes);
+    std::expected<std::shared_ptr<const BindLayout>, Error> getBindLayout(std::span<const BindingKind> kinds);
+    //! The layout with the bind groups of layouts in sets 0 and 1, and the bindless heap in set 2.
+    std::expected<vk::PipelineLayout, Error> getPipelineLayout(const BindLayouts& layouts);
+    std::expected<BindLayouts, Error> getBindLayouts(const std::array<std::span<const BindingKind>, maxBindGroups>& kinds);
     void discard(VulkanCommandList& list);
     std::expected<std::uint32_t, Error> writeDescriptor(SlotAllocator& slots, std::uint32_t binding, vk::DescriptorType type,
                                                         const vk::DescriptorImageInfo& image);
@@ -229,11 +234,15 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     vk::PhysicalDeviceAccelerationStructurePropertiesKHR accelerationProperties;
     vk::PhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingProperties;
     float timestampPeriod = 1.0f;
+    vk::UniqueDescriptorSetLayout emptyLayout;
     vk::UniqueDescriptorSetLayout descriptorLayout;
     vk::UniqueDescriptorPool descriptorPool;
     vk::DescriptorSet descriptorSet;
     vk::UniquePipelineLayout pipelineLayout;
     std::mutex descriptorMutex;
+    std::mutex layoutMutex;
+    std::map<std::vector<BindingKind>, std::shared_ptr<const BindLayout>> bindLayouts;
+    std::map<std::array<const BindLayout*, maxBindGroups>, vk::UniquePipelineLayout> pipelineLayouts;
     SlotAllocator textureSlots;
     SlotAllocator samplerSlots;
     std::optional<PipelineCache> pipelineCache;
@@ -309,6 +318,20 @@ struct VulkanImage final : Image {
     std::uint32_t mipLevels = 1;
 };
 
+struct VulkanBindLayout final : BindLayout {
+    vk::UniqueDescriptorSetLayout layout;
+};
+
+struct VulkanBindGroup final : BindGroup {
+    ~VulkanBindGroup() override;
+
+    std::shared_ptr<VulkanDevice> device;
+    vk::DescriptorPool pool;
+    vk::DescriptorSet set;
+    std::vector<std::shared_ptr<Image>> images;
+    std::vector<std::shared_ptr<Sampler>> samplers;
+};
+
 struct VulkanSampler final : Sampler {
     ~VulkanSampler() override;
 
@@ -335,6 +358,7 @@ struct VulkanComputePipeline final : ComputePipeline {
 
     std::shared_ptr<VulkanDevice> device;
     vk::Pipeline pipeline;
+    vk::PipelineLayout layout;
     CompileState state;
 };
 
@@ -345,6 +369,7 @@ struct VulkanGraphicsPipeline final : GraphicsPipeline {
 
     std::shared_ptr<VulkanDevice> device;
     vk::Pipeline pipeline;
+    vk::PipelineLayout layout;
     CompileState state;
 };
 
@@ -372,6 +397,7 @@ struct VulkanCommandList final : CommandList {
     void endRender(const RenderEnd& end) override;
     void setScissor(const Rect& rect) override;
     void setStencilReference(std::uint32_t reference) override;
+    void bindGroup(std::uint32_t) override {}
     void draw(const GraphicsPipeline& pipeline, std::uint32_t vertexCount, std::uint32_t instanceCount, std::span<const std::byte> arguments) override;
     void drawIndexed(const GraphicsPipeline& pipeline, std::uint64_t indices, std::uint32_t indexCount, std::uint32_t instanceCount,
                      std::span<const std::byte> arguments) override;
@@ -388,7 +414,7 @@ struct VulkanCommandList final : CommandList {
     void traceRays(const VulkanRayTracingPipeline& pipeline, const Shader& raygen, DispatchSize size, std::span<const std::byte> arguments);
     std::expected<Placement, Error> place(std::span<const std::byte> data);
     void pushRoot(std::span<const std::byte> arguments);
-    void bind(vk::PipelineBindPoint point, vk::Pipeline pipeline);
+    bool bind(vk::PipelineBindPoint point, vk::Pipeline pipeline, vk::PipelineLayout layout, const BindLayouts& layouts);
     bool bindIndices(std::uint64_t address);
     void synchronize(vk::PipelineStageFlags2 stages, vk::PipelineStageFlags2 readStages = {});
     void synchronizeCopy(std::span<const CopyRange> reads, std::span<const CopyRange> writes);
@@ -397,7 +423,12 @@ struct VulkanCommandList final : CommandList {
     std::shared_ptr<VulkanDevice> device;
     std::uint64_t id = 0;
     bool closed = false;
-    std::array<vk::Pipeline, 3> boundPipelines{};
+    struct BoundState {
+        vk::Pipeline pipeline;
+        vk::PipelineLayout layout;
+        std::array<const BindGroup*, maxBindGroups> groups{};
+    };
+    std::array<BoundState, 3> bound{};
     vk::DeviceAddress boundRoot = ~vk::DeviceAddress{0};
     vk::DeviceAddress boundIndices = 0;
     CommandPool pool;

@@ -17,7 +17,7 @@ VulkanTimestampQuery::~VulkanTimestampQuery() {
 std::expected<void, Error> TimestampQuery::open(Device& device) {
     if (!device)
         return fail(ErrorCode::InvalidState, "the device is not open");
-    auto& owner = static_cast<Backend::VulkanDevice&>(*device.getBackend());
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
     std::expected<vk::QueryPool, Error> pool = Backend::checkVulkan(owner.device->createQueryPool({{}, vk::QueryType::eTimestamp, 2}), "vkCreateQueryPool");
     if (!pool)
         return std::unexpected(std::move(pool.error()));

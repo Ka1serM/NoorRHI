@@ -7,7 +7,9 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
+#include "NoorRHI/Core/Bindings.h"
 #include "NoorRHI/Core/Error.h"
 #include "NoorRHI/Core/Format.h"
 #include "NoorRHI/Core/Types.h"
@@ -16,19 +18,22 @@ namespace NoorRHI {
 
 class Device;
 namespace Backend {
+struct Access;
 struct ComputePipeline;
 struct GraphicsPipeline;
 }
 
 enum class ShaderStage : std::uint8_t { Compute, Vertex, Fragment, RayGeneration, Miss, ClosestHit, AnyHit, Intersection, Callable };
 
-//! noorrhi_add_shaders generates one per entry point, with SPIR-V or WGSL code indexed by hardware ray tracing (bit 0) and cooperative matrices (bit 1).
+//! noorrhi_add_shaders generates one per entry point, with module code indexed by hardware ray tracing (bit 0) and cooperative matrices (bit 1).
 struct Shader {
     std::array<std::span<const std::byte>, 4> code;
     std::string_view entryPoint;
     ShaderStage stage = ShaderStage::Compute;
     DispatchSize threadGroupSize;
     std::uint32_t fallbackIndex = 0;
+    //! The binding kinds of each ParameterBlock of the module, in the order of declaration.
+    std::array<std::span<const BindingKind>, maxBindGroups> groups{};
 
     std::span<const std::byte> getCode(const bool hardwareRayTracing, const bool cooperativeMatrices) const {
         return code[static_cast<std::size_t>(hardwareRayTracing) | static_cast<std::size_t>(cooperativeMatrices) << 1];
@@ -80,10 +85,10 @@ public:
     bool isReady() const;
     [[nodiscard]] std::expected<void, Error> wait() const;
 
-    Backend::ComputePipeline* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::shared_ptr<Backend::ComputePipeline> backend;
 };
 
@@ -95,13 +100,16 @@ public:
     bool isReady() const;
     [[nodiscard]] std::expected<void, Error> wait() const;
 
-    Backend::GraphicsPipeline* getBackend() const { return backend.get(); }
     explicit operator bool() const { return backend != nullptr; }
 
 private:
+    friend struct Backend::Access;
     std::shared_ptr<Backend::GraphicsPipeline> backend;
 };
 
 [[nodiscard]] std::expected<void, Error> prepareShader(Device& device, const Shader& shader);
+//! The module code of shader with each named function replaced by the function of that name in donor, which is module code of the same device.
+[[nodiscard]] std::expected<std::vector<std::byte>, Error> replaceFunctions(const Shader& shader, std::span<const std::string_view> names,
+                                                                           std::span<const std::byte> donor);
 
 }

@@ -29,18 +29,17 @@
 
 namespace NoorRHI::Backend {
 
-//! The bindings of group 0 that a shader declares; slangc leaves out the ones it does not use.
+//! The bindings of group 0 that an entry point uses.
 using BindingSet = std::bitset<bindingCount>;
 
 struct WebGpuShaderModule {
     wgpu::ShaderModule module;
-    BindingSet bindings;
+    std::shared_ptr<const std::string> text;
 };
 
 //! The WGSL of a shader with the pools of the device, which any thread prepares before the thread of the device creates the module.
 struct WebGpuPreparedShader {
     std::string text;
-    BindingSet bindings;
 };
 
 inline constexpr std::size_t argumentAlignment = 16;
@@ -110,6 +109,21 @@ struct WebGpuCommandList;
 struct WebGpuPlatform;
 struct WebGpuTimestampQuery;
 
+struct WebGpuBindLayout final : BindLayout {
+    wgpu::BindGroupLayout layout;
+};
+
+struct WebGpuBindGroup final : BindGroup {
+    wgpu::BindGroup group;
+    std::vector<std::shared_ptr<const WebGpuImage>> images;
+};
+
+//! A pipeline binds group 0 with the sampled pools only when its shaders sample them, so the textures of its bind groups get the sampled texture limit of a stage.
+struct GroupLayout {
+    bool pools = true;
+    BindLayouts groups;
+};
+
 struct GpuHeap {
     wgpu::Buffer buffer;
     RangeAllocator ranges;
@@ -157,6 +171,10 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     std::expected<wgpu::RenderPipeline, Error> getBlitPipeline(wgpu::TextureFormat format);
     std::expected<wgpu::RenderPipeline, Error> getMipPipeline(wgpu::TextureFormat format);
     bool isRenderable(ImageFormat format) const;
+    bool isFilterable(ImageFormat format) const;
+    std::expected<std::shared_ptr<const WebGpuBindLayout>, Error> getBindLayout(std::span<const BindingKind> kinds);
+    std::expected<BindLayouts, Error> getBindLayouts(const std::array<std::span<const BindingKind>, maxBindGroups>& kinds);
+    std::expected<wgpu::PipelineLayout, Error> createPipelineLayout(bool compute, const GroupLayout& layout);
 
     std::unique_ptr<WebGpuPlatform> platform;
     wgpu::Instance instance;
@@ -190,6 +208,13 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     wgpu::PipelineLayout renderLayout;
     wgpu::BindGroup computeGroup;
     wgpu::BindGroup renderGroup;
+    wgpu::BindGroupLayout plainComputeGroupLayout;
+    wgpu::BindGroupLayout plainRenderGroupLayout;
+    wgpu::BindGroup plainComputeGroup;
+    wgpu::BindGroup plainRenderGroup;
+    wgpu::BindGroupLayout emptyGroupLayout;
+    wgpu::BindGroup emptyGroup;
+    std::map<std::vector<BindingKind>, std::shared_ptr<const WebGpuBindLayout>> bindLayouts;
     wgpu::BindGroup argumentGroup;
     std::uint64_t version = 1;
     bool trimPending = false;
@@ -273,8 +298,12 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
 
     std::expected<void, Error> generateLevels(const TextureRegion& region, std::uint32_t firstLevel, std::uint32_t levelCount);
     bool isShadowed() const { return sampled.binding != 0 && (texture || storageBinding != 0); }
+    //! An image in a sampled pool has the levels that its slot holds.
+    std::uint32_t getPrimaryLevels() const { return texture || storageBinding != 0 ? mipLevels : sampled.levels; }
     bool needsShadowRefresh(const BindingSet& sampledPools) const { return shadowStale && sampledPools[sampled.binding]; }
     wgpu::TextureView createView(const TextureRegion& region) const;
+    //! The view of the whole own texture that a bind group reads.
+    wgpu::TextureView createGroupView() const;
 
     std::shared_ptr<WebGpuDevice> device;
     wgpu::Texture texture;
@@ -296,7 +325,9 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
     bool surfaceSuboptimal = false;
 };
 
-struct WebGpuSampler final : Sampler {};
+struct WebGpuSampler final : Sampler {
+    wgpu::Sampler sampler;
+};
 
 struct WebGpuCompilation {
     std::shared_ptr<WebGpuDevice> device;
@@ -312,6 +343,7 @@ struct WebGpuComputePipeline final : ComputePipeline, std::enable_shared_from_th
 
     wgpu::ComputePipeline pipeline;
     BindingSet bindings;
+    bool pools = true;
     WebGpuCompilation compilation;
 };
 
@@ -320,6 +352,7 @@ struct WebGpuGraphicsPipeline final : GraphicsPipeline, std::enable_shared_from_
     std::expected<void, Error> wait() override;
 
     wgpu::RenderPipeline pipeline;
+    bool pools = true;
     WebGpuCompilation compilation;
 };
 
@@ -448,8 +481,14 @@ struct LabelCommand {
     bool pop = false;
 };
 
+struct BindGroupCommand {
+    std::uint32_t index = 0;
+    std::shared_ptr<const WebGpuBindGroup> group;
+};
+
 struct RecordedCommand : std::variant<DispatchCommand, ConcurrentCommand, BeginRenderCommand, EndRenderCommand, ScissorCommand, StencilReferenceCommand,
-                                      DrawCommand, CopyCommand, BufferCopyCommand, UploadCommand, DownloadCommand, PatchCommand, TimestampCommand, LabelCommand> {
+                                      DrawCommand, CopyCommand, BufferCopyCommand, UploadCommand, DownloadCommand, PatchCommand, TimestampCommand, LabelCommand,
+                                      BindGroupCommand> {
     using variant::variant;
 };
 
@@ -476,6 +515,7 @@ struct WebGpuCommandList final : CommandList {
     void endTimestamp(TimestampQuery& query) override;
     void pushLabel(std::string_view name) override;
     void popLabel() override;
+    void bindGroup(std::uint32_t index) override;
 
     std::uint32_t place(std::span<const std::byte> data);
     void patch(std::uint64_t address, std::span<const std::byte> data);

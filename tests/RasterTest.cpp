@@ -165,12 +165,12 @@ TEST_CASE("textures sample with repeat, mirror and clamp modes") {
     REQUIRE_OK(pipeline.open(*device, makeDesc(Raster::textureMain)));
     std::vector<Image> neighbours(5);
     for (std::uint32_t index = 0; index < neighbours.size(); ++index) {
-        REQUIRE_OK(neighbours[index].open(*device, {.width = 2 + index, .height = 2}));
+        REQUIRE_OK(neighbours[index].open(*device, {.width = 2 + index, .height = 2, .usage = ImageUsage::Bindless}));
         REQUIRE_OK(Test::uploadTexels(neighbours[index], std::vector<std::uint32_t>(std::size_t{2 + index} * 2, 0xff00ffffu)));
     }
     constexpr std::array<std::uint32_t, 4> quad{0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu};
     Image texture;
-    REQUIRE_OK(texture.open(*device, {.width = 2, .height = 2}));
+    REQUIRE_OK(texture.open(*device, {.width = 2, .height = 2, .usage = ImageUsage::Bindless}));
     REQUIRE_OK(Test::uploadTexels(texture, quad));
     std::expected<Image, Error> target = openTarget(*device);
     REQUIRE_OK(target);

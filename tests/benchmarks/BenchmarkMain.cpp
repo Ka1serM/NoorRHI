@@ -17,9 +17,8 @@ int main(const int argumentCount, char** arguments) {
         return 1;
     }
     const NoorRHI::DeviceFeatures& features = device.getFeatures();
-    std::printf("DEVICE|%s|%s|hardwareRayTracing=%d|cooperativeMatrices=%zu|subgroups=%d|float16=%d\n", device.getInfo().name.c_str(),
-                device.getInfo().api == NoorRHI::GraphicsApi::Vulkan ? "Vulkan" : "WebGPU", features.hardwareRayTracing,
-                features.cooperativeMatrixShapes.size(), features.subgroups, features.shaderFloat16);
+    std::printf("DEVICE|%s|hardwareRayTracing=%d|cooperativeMatrices=%zu|subgroups=%d|float16=%d\n", device.getInfo().name.c_str(),
+                features.hardwareRayTracing, features.cooperativeMatrixShapes.size(), features.subgroups, features.shaderFloat16);
     int failures = 0;
     for (const Benchmark::Case& benchmark : Benchmark::getCases()) {
         if (!benchmark.name.contains(filter))
