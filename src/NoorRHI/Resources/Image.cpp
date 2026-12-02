@@ -1,5 +1,6 @@
 #include "NoorRHI/Resources/Image.h"
 
+#include <algorithm>
 #include <bit>
 
 #include "NoorRHI/Core/Backend.h"
@@ -20,8 +21,8 @@ std::expected<void, Error> Backend::checkImageDesc(const ImageDesc& desc) {
         return fail(ErrorCode::InvalidArgument, "stencil images are attachments only");
     if (desc.mipLevels == 0 || desc.mipLevels > static_cast<std::uint32_t>(std::bit_width(std::max(desc.width, desc.height))))
         return fail(ErrorCode::InvalidArgument, "the mip level count must be between one and the full chain of the extent");
-    if (desc.mipLevels > 1 && !isTextureOnly(desc.usage))
-        return fail(ErrorCode::InvalidArgument, "only images with no usage but Sampled and Bindless have mip chains");
+    if (desc.mipLevels > 1 && !canHaveMipChain(desc.usage))
+        return fail(ErrorCode::InvalidArgument, "only images with no usage but Sampled, Bindless and ColorAttachment have mip chains");
     if (info.blockExtent > 1 && !isTextureOnly(desc.usage))
         return fail(ErrorCode::InvalidArgument, "block-compressed images have no usage but Sampled and Bindless");
     if (desc.samples != 1 && desc.samples != 4)
@@ -44,13 +45,15 @@ std::expected<void, Error> Image::upload(const std::span<const std::byte> pixels
     return backend->upload(pixels, levels);
 }
 
-std::expected<void, Error> Image::download(const std::span<std::byte> destination) const {
-    return download(destination, {.width = width, .height = height});
+std::expected<void, Error> Image::download(const std::span<std::byte> destination, const std::uint32_t level) const {
+    return download(destination, {.width = std::max(width >> level, 1u), .height = std::max(height >> level, 1u)}, level);
 }
 
-std::expected<void, Error> Image::download(const std::span<std::byte> destination, const Rect region) const {
-    if (!backend || region.x < 0 || region.y < 0)
+std::expected<void, Error> Image::download(const std::span<std::byte> destination, const Rect region, const std::uint32_t level) const {
+    if (!backend || region.x < 0 || region.y < 0 || level >= mipLevels)
         return fail(ErrorCode::InvalidArgument, "the download region exceeds the image");
+    const std::uint32_t width = std::max(this->width >> level, 1u);
+    const std::uint32_t height = std::max(this->height >> level, 1u);
     const auto x = static_cast<std::uint32_t>(region.x);
     const auto y = static_cast<std::uint32_t>(region.y);
     const std::uint32_t regionWidth = region.width;
@@ -63,7 +66,7 @@ std::expected<void, Error> Image::download(const std::span<std::byte> destinatio
         return fail(ErrorCode::InvalidArgument, "block-compressed images download only as a whole level");
     if (destination.size() != getLevelByteSize(format, regionWidth, regionHeight))
         return fail(ErrorCode::InvalidArgument, "the destination must match the size of the region");
-    return backend->download(x, y, regionWidth, regionHeight, destination);
+    return backend->download(x, y, regionWidth, regionHeight, level, destination);
 }
 
 }

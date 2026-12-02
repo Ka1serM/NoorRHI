@@ -64,7 +64,7 @@ struct Image {
     virtual ~Image() = default;
 
     virtual std::expected<void, Error> upload(std::span<const std::byte> levels, std::uint32_t levelCount) = 0;
-    virtual std::expected<void, Error> download(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height,
+    virtual std::expected<void, Error> download(std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height, std::uint32_t level,
                                                 std::span<std::byte> destination) = 0;
 };
 
@@ -225,7 +225,7 @@ struct CommandList {
     virtual void drawIndexed(const GraphicsPipeline& pipeline, std::uint64_t indices, std::uint32_t indexCount, std::uint32_t instanceCount,
                              std::span<const std::byte> arguments) = 0;
     virtual void drawIndirect(const GraphicsPipeline& pipeline, const IndirectDraw& draw, std::span<const std::byte> arguments) = 0;
-    virtual void copy(const Image& source, const Image& destination, const Rect& sourceRegion) = 0;
+    virtual void copy(const Image& source, const Image& destination, const Rect& sourceRegion, std::uint32_t sourceLevel, std::uint32_t destinationLevel) = 0;
     virtual void copy(std::uint64_t address, const Image& destination, std::uint32_t level) = 0;
     virtual void upload(std::uint64_t address, std::span<const std::byte> data) = 0;
     virtual void download(std::uint64_t address, Readback& readback, std::size_t bytes) = 0;

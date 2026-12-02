@@ -244,8 +244,10 @@ std::expected<void, Error> WebGpuImage::generateLevels(const TextureRegion& regi
 }
 
 std::expected<void, Error> WebGpuImage::download(const std::uint32_t x, const std::uint32_t y, const std::uint32_t regionWidth,
-                                                 const std::uint32_t regionHeight, const std::span<std::byte> destination) {
+                                                 const std::uint32_t regionHeight, const std::uint32_t level, const std::span<std::byte> destination) {
     const FormatInfo info = getFormatInfo(format);
+    if (level >= getPrimaryLevels())
+        return fail(ErrorCode::Unsupported, "the WebGPU texture pool of the image holds fewer levels");
     const std::uint32_t columns = (regionWidth + info.blockExtent - 1) / info.blockExtent;
     const std::uint32_t rows = (regionHeight + info.blockExtent - 1) / info.blockExtent;
     const std::uint32_t rowBytes = columns * info.blockBytes;
@@ -255,7 +257,8 @@ std::expected<void, Error> WebGpuImage::download(const std::uint32_t x, const st
         [&](const wgpu::CommandEncoder& encoder, const wgpu::Buffer& readback) {
             const TextureRegion region = device->getPrimary(*this);
             const wgpu::TexelCopyTextureInfo source{.texture = region.texture,
-                                                    .origin = {region.x + x, region.y + y, region.layer},
+                                                    .mipLevel = level,
+                                                    .origin = {(region.x >> level) + x, (region.y >> level) + y, region.layer},
                                                     .aspect = info.depth ? wgpu::TextureAspect::DepthOnly : wgpu::TextureAspect::All};
             const wgpu::TexelCopyBufferInfo target{.layout = {.offset = 0, .bytesPerRow = pitch, .rowsPerImage = rows}, .buffer = readback};
             const wgpu::Extent3D extent{columns * info.blockExtent, rows * info.blockExtent, 1};

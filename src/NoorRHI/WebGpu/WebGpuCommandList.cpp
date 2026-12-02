@@ -12,7 +12,7 @@ CommandList::CommandList(Device& device, const Queue queue) {
         return;
     auto list = std::make_unique<Backend::WebGpuCommandList>();
     list->device = static_cast<Backend::WebGpuDevice&>(*Backend::Access::get(device)).shared_from_this();
-    list->id = list->device->openList();
+    list->id = list->device->openList(*list);
     list->queue = queue;
     backend = std::move(list);
 }
@@ -21,7 +21,7 @@ namespace Backend {
 
 WebGpuCommandList::~WebGpuCommandList() {
     if (device)
-        device->closeList(id);
+        device->closeList(*this);
 }
 
 namespace {
@@ -95,6 +95,8 @@ void WebGpuCommandList::beginRender(const RenderTarget& target) {
     begin.clearColor = target.clearColor;
     begin.clearDepth = target.clearDepth;
     begin.clearStencil = target.clearStencil;
+    begin.loadDepth = target.loadDepth;
+    begin.level = target.level;
     renderBegin = commands.size();
     commands.emplace_back(std::move(begin));
 }
@@ -176,15 +178,16 @@ void WebGpuCommandList::drawIndirect(const GraphicsPipeline& pipeline, const Ind
     drawScratchBytes += std::uint64_t{draw.maxDraws} * (indexed ? sizeof(DrawIndexedArgs) : sizeof(DrawArgs));
 }
 
-void WebGpuCommandList::copy(const Image& source, const Image& destination, const Rect& sourceRegion) {
+void WebGpuCommandList::copy(const Image& source, const Image& destination, const Rect& sourceRegion, const std::uint32_t sourceLevel,
+                             const std::uint32_t destinationLevel) {
     std::shared_ptr<WebGpuImage> from = getImage(source);
     std::shared_ptr<WebGpuImage> to = getImage(destination);
-    const bool direct = sourceRegion.width == to->width && sourceRegion.height == to->height && from->format == to->format;
+    const bool direct = sourceRegion.width == to->widthOf(destinationLevel) && sourceRegion.height == to->heightOf(destinationLevel) && from->format == to->format;
     if (!direct
         && !check(device->isFilterable(from->format) && device->isRenderable(to->format), ErrorCode::Unsupported,
                   "a scaled WebGPU copy needs a filterable source format and a renderable destination format"))
         return;
-    commands.emplace_back(CopyCommand{std::move(from), std::move(to), sourceRegion});
+    commands.emplace_back(CopyCommand{std::move(from), std::move(to), sourceRegion, sourceLevel, destinationLevel});
 }
 
 void WebGpuCommandList::copy(const std::uint64_t address, const Image& destination, const std::uint32_t level) {
@@ -288,7 +291,10 @@ struct Replayer {
     const void* boundPools = nullptr;
     std::array<std::shared_ptr<const WebGpuBindGroup>, maxBindGroups> groups;
     std::array<const void*, maxBindGroups> boundGroups{};
-    std::uint64_t boundIndices = 0;
+    //! The heap that the pass reads indices from; each draw starts at its offset as its first index.
+    const void* boundIndices = nullptr;
+    Rect boundScissor;
+    std::uint32_t boundReference = 0;
     wgpu::BindGroup countGroup;
 
     template <class Pass>
@@ -413,29 +419,32 @@ struct Replayer {
         if (!command.counts.empty())
             countDraws(command.counts);
         const TextureRegion color = device.getPrimary(*command.color);
-        if (command.depth && (color.texture.GetWidth() != command.depth->width || color.texture.GetHeight() != command.depth->height))
+        const std::uint32_t level = command.level;
+        if (command.depth
+            && (std::max(color.texture.GetWidth() >> level, 1u) != command.depth->width || std::max(color.texture.GetHeight() >> level, 1u) != command.depth->height))
             return fail(ErrorCode::Unsupported, "on WebGPU a storage color image cannot share a render pass with a depth image");
         const wgpu::LoadOp load = command.clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
         wgpu::RenderPassColorAttachment colorAttachment{
-            .view = command.color->createView(color),
+            .view = command.color->viewOf(color, level),
             .loadOp = load,
             .storeOp = command.keepColor ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard,
             .clearValue = {command.clearColor.x, command.clearColor.y, command.clearColor.z, command.clearColor.w},
         };
         if (command.resolve)
-            colorAttachment.resolveTarget = command.resolve->createView(device.getPrimary(*command.resolve));
+            colorAttachment.resolveTarget = command.resolve->viewOf(device.getPrimary(*command.resolve));
         const wgpu::StoreOp depthStore = command.keepDepth ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard;
+        const wgpu::LoadOp depthLoad = command.loadDepth ? wgpu::LoadOp::Load : load;
         wgpu::RenderPassDepthStencilAttachment depthAttachment;
         if (command.depth)
-            depthAttachment.view = command.depth->createView(device.getPrimary(*command.depth));
+            depthAttachment.view = command.depth->viewOf(device.getPrimary(*command.depth));
         //! The browser reads the clear value even for a stencil without depth, and it refuses the NaN that marks it unset.
         depthAttachment.depthClearValue = command.clearDepth;
         if (command.depth && hasDepthAspect(command.depth->format)) {
-            depthAttachment.depthLoadOp = load;
+            depthAttachment.depthLoadOp = depthLoad;
             depthAttachment.depthStoreOp = depthStore;
         }
         if (command.depth && getFormatInfo(command.depth->format).stencil) {
-            depthAttachment.stencilLoadOp = load;
+            depthAttachment.stencilLoadOp = depthLoad;
             depthAttachment.stencilStoreOp = depthStore;
             depthAttachment.stencilClearValue = command.clearStencil;
         }
@@ -449,9 +458,10 @@ struct Replayer {
                                                     .timestampWrites = query ? &timestamps : nullptr};
         render = encoder.BeginRenderPass(&descriptor);
         forgetBindings();
-        boundIndices = 0;
-        render.SetViewport(0, 0, static_cast<float>(command.color->width), static_cast<float>(command.color->height), 0, 1);
-        render.SetScissorRect(0, 0, command.color->width, command.color->height);
+        //! A new pass starts with no index buffer, the whole target as viewport and scissor, and stencil reference 0.
+        boundIndices = nullptr;
+        boundScissor = {.width = command.color->widthOf(level), .height = command.color->heightOf(level)};
+        boundReference = 0;
         pass = &command;
         return {};
     }
@@ -473,23 +483,35 @@ struct Replayer {
     }
 
     std::expected<void, Error> operator()(const ScissorCommand& command) {
+        if (command.rect == boundScissor)
+            return {};
+        boundScissor = command.rect;
         render.SetScissorRect(static_cast<std::uint32_t>(command.rect.x), static_cast<std::uint32_t>(command.rect.y), command.rect.width, command.rect.height);
         return {};
     }
 
     std::expected<void, Error> operator()(const StencilReferenceCommand& command) {
+        if (std::exchange(boundReference, command.reference) == command.reference)
+            return {};
         render.SetStencilReference(command.reference);
         return {};
     }
 
     std::expected<void, Error> operator()(const DrawCommand& command) {
         bind(render, *command.pipeline, device.renderGroup, device.plainRenderGroup, command.root);
-        if (command.indices != 0 && command.indices != boundIndices) {
-            render.SetIndexBuffer(device.heaps[0].buffer, wgpu::IndexFormat::Uint32, command.indices);
-            boundIndices = command.indices;
+        const bool indexed = command.indices != 0;
+        //! The indirect arguments count their first index from the bound offset, so an indirect draw binds the heap at its offset.
+        const bool direct = command.drawCount == 0;
+        if (indexed && direct && boundIndices != device.heaps[0].buffer.Get()) {
+            render.SetIndexBuffer(device.heaps[0].buffer, wgpu::IndexFormat::Uint32);
+            boundIndices = device.heaps[0].buffer.Get();
         }
-        if (command.drawCount == 0 && command.indices != 0)
-            render.DrawIndexed(command.elementCount, command.instanceCount);
+        if (indexed && !direct) {
+            render.SetIndexBuffer(device.heaps[0].buffer, wgpu::IndexFormat::Uint32, command.indices);
+            boundIndices = nullptr;
+        }
+        if (direct && indexed)
+            render.DrawIndexed(command.elementCount, command.instanceCount, static_cast<std::uint32_t>(command.indices / sizeof(std::uint32_t)));
         else if (command.drawCount == 0)
             render.Draw(command.elementCount, command.instanceCount);
         const wgpu::Buffer& buffer = command.scratch ? device.drawScratch : device.heaps[0].buffer;
@@ -508,11 +530,17 @@ struct Replayer {
         return {};
     }
 
-    void copyTexels(const TextureRegion& from, const TextureRegion& to, const std::uint32_t width, const std::uint32_t height) const {
-        const wgpu::TexelCopyTextureInfo source{.texture = from.texture, .origin = {from.x, from.y, from.layer}};
-        const wgpu::TexelCopyTextureInfo destination{.texture = to.texture, .origin = {to.x, to.y, to.layer}};
+    //! The origins of the regions are in texels of their levels.
+    void copyTexels(const TextureRegion& from, const std::uint32_t fromLevel, const TextureRegion& to, const std::uint32_t toLevel, const std::uint32_t width,
+                    const std::uint32_t height) const {
+        const wgpu::TexelCopyTextureInfo source{.texture = from.texture, .mipLevel = fromLevel, .origin = {from.x, from.y, from.layer}};
+        const wgpu::TexelCopyTextureInfo destination{.texture = to.texture, .mipLevel = toLevel, .origin = {to.x, to.y, to.layer}};
         const wgpu::Extent3D size{width, height, 1};
         encoder.CopyTextureToTexture(&source, &destination, &size);
+    }
+
+    static TextureRegion atLevel(const TextureRegion& region, const std::uint32_t level) {
+        return {region.texture, region.layer, region.x >> level, region.y >> level};
     }
 
     std::expected<void, Error> operator()(const CopyCommand& command) {
@@ -520,47 +548,52 @@ struct Replayer {
         const WebGpuImage& from = *command.source;
         WebGpuImage& to = *command.destination;
         const Rect& region = command.region;
-        TextureRegion source = device.getPrimary(from);
+        std::uint32_t sourceLevel = command.sourceLevel;
+        const std::uint32_t destinationLevel = command.destinationLevel;
+        const std::uint32_t width = to.widthOf(destinationLevel);
+        const std::uint32_t height = to.heightOf(destinationLevel);
+        TextureRegion source = atLevel(device.getPrimary(from), sourceLevel);
         source.x += static_cast<std::uint32_t>(region.x);
         source.y += static_cast<std::uint32_t>(region.y);
-        const TextureRegion destination = device.getPrimary(to);
+        const TextureRegion destination = atLevel(device.getPrimary(to), destinationLevel);
         to.shadowStale = true;
-        if (source.texture.Get() == destination.texture.Get() && source.layer == destination.layer) {
+        if (source.texture.Get() == destination.texture.Get() && source.layer == destination.layer && sourceLevel == destinationLevel) {
             const wgpu::TextureDescriptor descriptor{.usage = wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst | wgpu::TextureUsage::TextureBinding,
                                                      .size = {region.width, region.height, 1},
                                                      .format = from.nativeFormat};
             const TextureRegion staged{device.device.CreateTexture(&descriptor)};
-            copyTexels(source, staged, region.width, region.height);
+            copyTexels(source, sourceLevel, staged, 0, region.width, region.height);
             source = staged;
+            sourceLevel = 0;
         }
-        if (region.width == to.width && region.height == to.height && from.format == to.format) {
-            copyTexels(source, destination, to.width, to.height);
+        if (region.width == width && region.height == height && from.format == to.format) {
+            copyTexels(source, sourceLevel, destination, destinationLevel, width, height);
             return {};
         }
         std::expected<wgpu::RenderPipeline, Error> pipeline = device.getBlitPipeline(to.nativeFormat);
         if (!pipeline)
             return std::unexpected(std::move(pipeline.error()));
-        const auto sourceWidth = static_cast<float>(source.texture.GetWidth());
-        const auto sourceHeight = static_cast<float>(source.texture.GetHeight());
+        const auto sourceWidth = static_cast<float>(std::max(source.texture.GetWidth() >> sourceLevel, 1u));
+        const auto sourceHeight = static_cast<float>(std::max(source.texture.GetHeight() >> sourceLevel, 1u));
         const std::array transform{static_cast<float>(source.x) / sourceWidth, static_cast<float>(source.y) / sourceHeight,
                                    static_cast<float>(region.width) / sourceWidth, static_cast<float>(region.height) / sourceHeight};
         const wgpu::BufferDescriptor transformDescriptor{.usage = wgpu::BufferUsage::Uniform, .size = sizeof(transform), .mappedAtCreation = true};
         const wgpu::Buffer transformBuffer = device.device.CreateBuffer(&transformDescriptor);
         std::memcpy(transformBuffer.GetMappedRange(), transform.data(), sizeof(transform));
         transformBuffer.Unmap();
-        const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = from.createView(source)},
+        const std::array entries{wgpu::BindGroupEntry{.binding = 0, .textureView = from.viewOf(source, sourceLevel)},
                                  wgpu::BindGroupEntry{.binding = 1, .sampler = device.blitSampler},
                                  wgpu::BindGroupEntry{.binding = 2, .buffer = transformBuffer}};
         const wgpu::BindGroupDescriptor groupDescriptor{.layout = device.blitGroupLayout, .entryCount = entries.size(), .entries = entries.data()};
         const wgpu::BindGroup group = device.device.CreateBindGroup(&groupDescriptor);
-        const wgpu::RenderPassColorAttachment attachment{.view = to.createView(destination), .loadOp = wgpu::LoadOp::Load, .storeOp = wgpu::StoreOp::Store};
+        const wgpu::RenderPassColorAttachment attachment{
+            .view = to.viewOf(destination, destinationLevel), .loadOp = wgpu::LoadOp::Load, .storeOp = wgpu::StoreOp::Store};
         const wgpu::RenderPassDescriptor descriptor{.colorAttachmentCount = 1, .colorAttachments = &attachment};
         const wgpu::RenderPassEncoder blit = encoder.BeginRenderPass(&descriptor);
         blit.SetPipeline(*pipeline);
         blit.SetBindGroup(0, group);
-        blit.SetViewport(static_cast<float>(destination.x), static_cast<float>(destination.y), static_cast<float>(to.width), static_cast<float>(to.height), 0,
-                         1);
-        blit.SetScissorRect(destination.x, destination.y, to.width, to.height);
+        blit.SetViewport(static_cast<float>(destination.x), static_cast<float>(destination.y), static_cast<float>(width), static_cast<float>(height), 0, 1);
+        blit.SetScissorRect(destination.x, destination.y, width, height);
         blit.Draw(3);
         blit.End();
         return {};

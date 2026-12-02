@@ -36,6 +36,10 @@ struct RenderTarget {
     float4 clearColor{0.0f, 0.0f, 0.0f, 1.0f};
     float clearDepth = 1.0f;
     std::uint32_t clearStencil = 0;
+    //! The depth and stencil keep the contents of earlier passes, also when clear clears the color.
+    bool loadDepth = false;
+    //! The mip level of the color image that the pass draws into; the depth image has the size of that level.
+    std::uint32_t level = 0;
 };
 
 //! A pass that does not know at its start that it is the last one gives its resolve image at its end.
@@ -44,6 +48,13 @@ struct RenderEnd {
     //! False lets the GPU drop the contents after the pass, so a tiled GPU never writes them to memory; the next pass on the image must clear it.
     bool keepColor = true;
     bool keepDepth = true;
+};
+
+struct ImageCopy {
+    //! The area of the source level; it is the whole level when empty.
+    std::optional<Rect> region;
+    std::uint32_t sourceLevel = 0;
+    std::uint32_t destinationLevel = 0;
 };
 
 template <class T>
@@ -112,7 +123,8 @@ public:
         traceRaysBytes(pipeline, raygen, size, toBytes(arguments));
     }
 
-    void copy(const Image& source, const Image& destination, std::optional<Rect> sourceRegion = std::nullopt);
+    //! Copies a region of a source level to the whole destination level, and scales it when the sizes differ.
+    void copy(const Image& source, const Image& destination, const ImageCopy& copy = {});
     template <class T>
     void copy(const Buffer<T>& source, const std::size_t offset, const Image& destination, const std::uint32_t level) {
         copyBytes(source.getPtr().getAddress(), source.getByteSize(), offset * sizeof(T), destination, level);

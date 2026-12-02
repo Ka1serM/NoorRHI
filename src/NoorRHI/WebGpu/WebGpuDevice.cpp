@@ -767,15 +767,28 @@ void WebGpuDevice::retire(std::function<void()> release) {
     releaseRetired();
 }
 
-std::uint64_t WebGpuDevice::openList() {
+std::uint64_t WebGpuDevice::openList(WebGpuCommandList& list) {
     std::lock_guard lock(mutex);
+    list.commands.swap(spareCommands);
+    list.arguments.swap(spareArguments);
+    list.uploads.swap(spareUploads);
     openLists.insert(nextListId);
     return nextListId++;
 }
 
-void WebGpuDevice::closeList(const std::uint64_t id) {
+void WebGpuDevice::closeList(WebGpuCommandList& list) {
+    //! The commands release their resources outside the lock, because a release retires through it.
+    list.commands.clear();
+    list.arguments.clear();
+    list.uploads.clear();
     std::lock_guard lock(mutex);
-    if (openLists.erase(id))
+    if (list.commands.capacity() > spareCommands.capacity())
+        list.commands.swap(spareCommands);
+    if (list.arguments.capacity() > spareArguments.capacity())
+        list.arguments.swap(spareArguments);
+    if (list.uploads.capacity() > spareUploads.capacity())
+        list.uploads.swap(spareUploads);
+    if (openLists.erase(list.id))
         releaseRetired();
 }
 
@@ -1066,7 +1079,7 @@ std::expected<Token, Error> WebGpuDevice::submit(CommandList& list, const std::s
     if (!replayed)
         return std::unexpected(std::move(replayed.error()));
     std::expected<Token, Error> token = submitCommands(encoder.Finish());
-    closeList(webList.id);
+    closeList(webList);
     for (const std::shared_ptr<WebGpuReadback>& readback : webList.readbacks) {
         if (!readback->recorded)
             continue;

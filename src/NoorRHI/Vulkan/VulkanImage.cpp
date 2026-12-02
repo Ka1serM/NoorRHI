@@ -63,8 +63,11 @@ namespace Backend {
 VulkanImage::~VulkanImage() {
     if (!device || !image)
         return;
+    std::vector<vk::ImageView> views{view.release(), sampledView.release(), storageView.release()};
+    for (vk::UniqueImageView& levelView : levelViews)
+        views.push_back(levelView.release());
     device->retire([owner = device.get(), image = this->image, memory = this->memory, externalMemory = this->externalMemory, owns = ownsImage,
-                    views = std::array{view.release(), sampledView.release(), storageView.release()}, sampled = sampledSlot, storage = storageSlot] {
+                    views = std::move(views), sampled = sampledSlot, storage = storageSlot] {
         owner->releaseSlot(owner->textureSlots, sampled);
         owner->releaseSlot(owner->textureSlots, storage);
         for (const vk::ImageView imageView : views)
@@ -145,6 +148,14 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     if (!view)
         return std::unexpected(std::move(view.error()));
     result->view = std::move(*view);
+    for (std::uint32_t level = 1; hasUsage(desc.usage, ImageUsage::ColorAttachment) && level < desc.mipLevels; ++level) {
+        std::expected<vk::UniqueImageView, Error> levelView = Backend::checkVulkan(
+            owner.device->createImageViewUnique({{}, result->image, vk::ImageViewType::e2D, result->format, {}, {result->aspect, level, 1, 0, 1}}),
+            "vkCreateImageView");
+        if (!levelView)
+            return std::unexpected(std::move(levelView.error()));
+        result->levelViews.push_back(std::move(*levelView));
+    }
     if (hasUsage(desc.usage, ImageUsage::Storage)) {
         std::expected<std::uint32_t, Error> slot = writeImageDescriptor(*result, true);
         if (!slot)
@@ -216,10 +227,10 @@ std::expected<void, Error> VulkanImage::upload(const std::span<const std::byte> 
 }
 
 std::expected<void, Error> VulkanImage::download(const std::uint32_t x, const std::uint32_t y, const std::uint32_t regionWidth,
-                                                 const std::uint32_t regionHeight, const std::span<std::byte> destination) {
+                                                 const std::uint32_t regionHeight, const std::uint32_t level, const std::span<std::byte> destination) {
     return device->download(destination, [&](const vk::CommandBuffer commands, const Allocation& staging) {
         commands.copyImageToBuffer(image, vk::ImageLayout::eGeneral, staging.buffer,
-                                   vk::BufferImageCopy(staging.offset, 0, 0, {aspect & ~vk::ImageAspectFlagBits::eStencil, 0, 0, 1},
+                                   vk::BufferImageCopy(staging.offset, 0, 0, {aspect & ~vk::ImageAspectFlagBits::eStencil, level, 0, 1},
                                                        {static_cast<std::int32_t>(x), static_cast<std::int32_t>(y), 0}, {regionWidth, regionHeight, 1}));
     });
 }

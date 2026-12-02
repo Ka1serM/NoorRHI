@@ -411,10 +411,13 @@ void WebGpuDevice::refreshShadows(const wgpu::CommandEncoder& encoder, const Bin
             continue;
         const TextureRegion primary = getPrimary(*image);
         const TextureRegion sampled = getSampled(*image);
-        const wgpu::TexelCopyTextureInfo from{.texture = primary.texture, .origin = {primary.x, primary.y, primary.layer}};
-        const wgpu::TexelCopyTextureInfo to{.texture = sampled.texture, .origin = {sampled.x, sampled.y, sampled.layer}};
-        const wgpu::Extent3D size{image->width, image->height, 1};
-        encoder.CopyTextureToTexture(&from, &to, &size);
+        for (std::uint32_t level = 0; level < std::min(image->getPrimaryLevels(), image->sampled.levels); ++level) {
+            const wgpu::TexelCopyTextureInfo from{
+                .texture = primary.texture, .mipLevel = level, .origin = {primary.x >> level, primary.y >> level, primary.layer}};
+            const wgpu::TexelCopyTextureInfo to{.texture = sampled.texture, .mipLevel = level, .origin = {sampled.x >> level, sampled.y >> level, sampled.layer}};
+            const wgpu::Extent3D size{image->widthOf(level), image->heightOf(level), 1};
+            encoder.CopyTextureToTexture(&from, &to, &size);
+        }
         image->shadowStale = false;
     }
 }
@@ -431,14 +434,25 @@ wgpu::TextureView WebGpuImage::createGroupView() const {
     return texture.CreateView(&descriptor);
 }
 
-wgpu::TextureView WebGpuImage::createView(const TextureRegion& region) const {
+const wgpu::TextureView& WebGpuImage::viewOf(const TextureRegion& region, const std::uint32_t level) const {
+    if (viewTexture.Get() != region.texture.Get() || viewLayer != region.layer) {
+        views.clear();
+        viewTexture = region.texture;
+        viewLayer = region.layer;
+    }
+    if (views.size() <= level)
+        views.resize(level + 1);
+    wgpu::TextureView& view = views[level];
+    if (view)
+        return view;
     const wgpu::TextureViewDescriptor descriptor{.format = nativeFormat,
                                                  .dimension = wgpu::TextureViewDimension::e2D,
-                                                 .baseMipLevel = 0,
+                                                 .baseMipLevel = level,
                                                  .mipLevelCount = 1,
                                                  .baseArrayLayer = region.layer,
                                                  .arrayLayerCount = 1};
-    return region.texture.CreateView(&descriptor);
+    view = region.texture.CreateView(&descriptor);
+    return view;
 }
 
 }

@@ -111,6 +111,7 @@ struct Rect {
     std::int32_t y = 0;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    bool operator==(const Rect&) const = default;
 };
 
 struct DispatchSize {

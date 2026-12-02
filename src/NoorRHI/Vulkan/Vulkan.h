@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <condition_variable>
 #include <cstddef>
@@ -297,7 +298,7 @@ struct VulkanImage final : Image {
     ~VulkanImage() override;
 
     std::expected<void, Error> upload(std::span<const std::byte> levels, std::uint32_t levelCount) override;
-    std::expected<void, Error> download(std::uint32_t x, std::uint32_t y, std::uint32_t regionWidth, std::uint32_t regionHeight,
+    std::expected<void, Error> download(std::uint32_t x, std::uint32_t y, std::uint32_t regionWidth, std::uint32_t regionHeight, std::uint32_t level,
                                         std::span<std::byte> destination) override;
 
     std::shared_ptr<VulkanDevice> device;
@@ -306,6 +307,8 @@ struct VulkanImage final : Image {
     vk::DeviceMemory externalMemory;
     bool ownsImage = true;
     vk::UniqueImageView view;
+    //! The views of the levels after the first, which a pass draws into.
+    std::vector<vk::UniqueImageView> levelViews;
     vk::UniqueImageView sampledView;
     vk::UniqueImageView storageView;
     std::uint32_t sampledSlot = 0;
@@ -316,6 +319,10 @@ struct VulkanImage final : Image {
     std::uint32_t width = 0;
     std::uint32_t height = 0;
     std::uint32_t mipLevels = 1;
+
+    vk::ImageView viewOf(std::uint32_t level) const { return level == 0 ? *view : *levelViews[level - 1]; }
+    std::uint32_t widthOf(std::uint32_t level) const { return std::max(width >> level, 1u); }
+    std::uint32_t heightOf(std::uint32_t level) const { return std::max(height >> level, 1u); }
 };
 
 struct VulkanBindLayout final : BindLayout {
@@ -402,7 +409,7 @@ struct VulkanCommandList final : CommandList {
     void drawIndexed(const GraphicsPipeline& pipeline, std::uint64_t indices, std::uint32_t indexCount, std::uint32_t instanceCount,
                      std::span<const std::byte> arguments) override;
     void drawIndirect(const GraphicsPipeline& pipeline, const IndirectDraw& draw, std::span<const std::byte> arguments) override;
-    void copy(const Image& source, const Image& destination, const Rect& sourceRegion) override;
+    void copy(const Image& source, const Image& destination, const Rect& sourceRegion, std::uint32_t sourceLevel, std::uint32_t destinationLevel) override;
     void copy(std::uint64_t address, const Image& destination, std::uint32_t level) override;
     void upload(std::uint64_t address, std::span<const std::byte> data) override;
     void download(std::uint64_t address, Readback& readback, std::size_t bytes) override;

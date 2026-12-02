@@ -46,8 +46,9 @@ public:
     bool operator==(const Image& other) const { return backend == other.backend; }
 
     [[nodiscard]] std::expected<void, Error> upload(std::span<const std::byte> pixels);
-    [[nodiscard]] std::expected<void, Error> download(std::span<std::byte> destination) const;
-    [[nodiscard]] std::expected<void, Error> download(std::span<std::byte> destination, Rect region) const;
+    [[nodiscard]] std::expected<void, Error> download(std::span<std::byte> destination, std::uint32_t level = 0) const;
+    //! The region is in texels of the level.
+    [[nodiscard]] std::expected<void, Error> download(std::span<std::byte> destination, Rect region, std::uint32_t level = 0) const;
 
 private:
     friend struct Backend::Access;

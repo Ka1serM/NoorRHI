@@ -16,8 +16,16 @@ Backend::CommandList* getRecording(const std::unique_ptr<Backend::CommandList>& 
     return backend && !backend->error ? backend.get() : nullptr;
 }
 
-bool matches(const Image& image, const Image& color) {
-    return image.getWidth() == color.getWidth() && image.getHeight() == color.getHeight();
+std::uint32_t widthOf(const Image& image, const std::uint32_t level) {
+    return std::max(image.getWidth() >> level, 1u);
+}
+
+std::uint32_t heightOf(const Image& image, const std::uint32_t level) {
+    return std::max(image.getHeight() >> level, 1u);
+}
+
+bool matches(const Image& image, const Image& color, const std::uint32_t level) {
+    return image.getWidth() == widthOf(color, level) && image.getHeight() == heightOf(color, level);
 }
 
 bool isAligned(const std::uint64_t address) {
@@ -96,19 +104,22 @@ void CommandList::beginRender(const RenderTarget& target) {
                         "the render target needs a color image with ColorAttachment usage"))
         return;
     const Image& color = *target.color;
+    const std::uint32_t level = target.level;
+    if (!list->check(level < color.getMipLevels(), ErrorCode::InvalidArgument, "the render target level is not in the color image"))
+        return;
     if (target.depth
-        && !list->check(*target.depth && hasUsage(target.depth->getUsage(), ImageUsage::DepthAttachment) && matches(*target.depth, color)
+        && !list->check(*target.depth && hasUsage(target.depth->getUsage(), ImageUsage::DepthAttachment) && matches(*target.depth, color, level)
                             && target.depth->getSamples() == color.getSamples(),
                         ErrorCode::InvalidArgument, "the depth image needs DepthAttachment usage and the size and sample count of the color image"))
         return;
     if (target.resolve
-        && !list->check(*target.resolve && color.getSamples() > 1 && target.resolve->getSamples() == 1 && matches(*target.resolve, color)
+        && !list->check(*target.resolve && color.getSamples() > 1 && target.resolve->getSamples() == 1 && matches(*target.resolve, color, 0)
                             && target.resolve->getFormat() == color.getFormat() && hasUsage(target.resolve->getUsage(), ImageUsage::ColorAttachment),
                         ErrorCode::InvalidArgument,
                         "the resolve image needs a multisampled color image and a single-sampled ColorAttachment image of the same size and format"))
         return;
-    list->render = {color.getFormat(), target.depth ? target.depth->getFormat() : ImageFormat::Undefined, color.getSamples(), color.getWidth(),
-                    color.getHeight(), target.resolve != nullptr};
+    list->render = {color.getFormat(), target.depth ? target.depth->getFormat() : ImageFormat::Undefined, color.getSamples(), widthOf(color, level),
+                    heightOf(color, level), target.resolve != nullptr};
     list->beginRender(target);
     list->rendering = true;
 }
@@ -201,18 +212,23 @@ void CommandList::traceRaysBytes(const RayTracingPipeline& pipeline, const Shade
     Backend::Access::get(pipeline)->traceRays(*list, raygen, size, arguments);
 }
 
-void CommandList::copy(const Image& source, const Image& destination, const std::optional<Rect> sourceRegion) {
+void CommandList::copy(const Image& source, const Image& destination, const ImageCopy& copy) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(source && destination, ErrorCode::InvalidArgument, "copy needs two open images")
-        || !list->check(!list->rendering, ErrorCode::InvalidState, "copy is not allowed inside beginRender"))
+        || !list->check(!list->rendering, ErrorCode::InvalidState, "copy is not allowed inside beginRender")
+        || !list->check(copy.sourceLevel < source.getMipLevels() && copy.destinationLevel < destination.getMipLevels(), ErrorCode::InvalidArgument,
+                        "the copy levels are not in the images"))
         return;
-    const Rect region = sourceRegion.value_or(Rect{0, 0, source.getWidth(), source.getHeight()});
+    const std::uint32_t sourceWidth = widthOf(source, copy.sourceLevel);
+    const std::uint32_t sourceHeight = heightOf(source, copy.sourceLevel);
+    const Rect region = copy.region.value_or(Rect{0, 0, sourceWidth, sourceHeight});
     const FormatInfo from = getFormatInfo(source.getFormat());
     const FormatInfo to = getFormatInfo(destination.getFormat());
     const bool inside = region.x >= 0 && region.y >= 0 && region.width != 0 && region.height != 0
-                        && std::uint64_t{static_cast<std::uint32_t>(region.x)} + region.width <= source.getWidth()
-                        && std::uint64_t{static_cast<std::uint32_t>(region.y)} + region.height <= source.getHeight();
-    const bool direct = region.width == destination.getWidth() && region.height == destination.getHeight() && source.getFormat() == destination.getFormat();
+                        && std::uint64_t{static_cast<std::uint32_t>(region.x)} + region.width <= sourceWidth
+                        && std::uint64_t{static_cast<std::uint32_t>(region.y)} + region.height <= sourceHeight;
+    const bool direct = region.width == widthOf(destination, copy.destinationLevel) && region.height == heightOf(destination, copy.destinationLevel)
+                        && source.getFormat() == destination.getFormat();
     const bool aligned = region.x % static_cast<std::int32_t>(from.blockExtent) == 0 && region.y % static_cast<std::int32_t>(from.blockExtent) == 0;
     if (!list->check(inside, ErrorCode::InvalidArgument, "the copy region is empty or exceeds the source image")
         || !list->check(!from.depth && !to.depth && source.getSamples() == 1 && destination.getSamples() == 1, ErrorCode::InvalidArgument,
@@ -221,7 +237,7 @@ void CommandList::copy(const Image& source, const Image& destination, const std:
                         "a scaled copy needs filterable formats and a block-compressed copy needs a block-aligned region of the destination size")
         || !list->check(direct || list->queue == Queue::Graphics, ErrorCode::InvalidArgument, "a scaled or converting copy needs the graphics queue"))
         return;
-    list->copy(*Backend::Access::get(source), *Backend::Access::get(destination), region);
+    list->copy(*Backend::Access::get(source), *Backend::Access::get(destination), region, copy.sourceLevel, copy.destinationLevel);
 }
 
 void CommandList::copyBytes(const std::uint64_t address, const std::size_t bufferBytes, const std::size_t offset, const Image& destination,

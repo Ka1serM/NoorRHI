@@ -67,6 +67,11 @@ constexpr bool isTextureOnly(const ImageUsage usage) {
     return usage != ImageUsage::None && (static_cast<std::uint32_t>(usage) & ~texture) == 0;
 }
 
+//! A pass draws into one level of a color image, so a sampled color image can have a mip chain.
+constexpr bool canHaveMipChain(const ImageUsage usage) {
+    return isTextureOnly(static_cast<ImageUsage>(static_cast<std::uint32_t>(usage) & ~static_cast<std::uint32_t>(ImageUsage::ColorAttachment)));
+}
+
 struct FormatInfo {
     std::uint32_t blockExtent = 1;
     std::uint32_t blockBytes = 4;

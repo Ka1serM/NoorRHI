@@ -194,7 +194,7 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
     const vk::AttachmentLoadOp load = target.clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
     vk::RenderingAttachmentInfo colorAttachment =
         vk::RenderingAttachmentInfo()
-            .setImageView(*color.view)
+            .setImageView(color.viewOf(target.level))
             .setImageLayout(vk::ImageLayout::eGeneral)
             .setLoadOp(load)
             .setStoreOp(vk::AttachmentStoreOp::eStore)
@@ -203,12 +203,14 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
         colorAttachment.setResolveMode(vk::ResolveModeFlagBits::eAverage)
             .setResolveImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*target.resolve)).view)
             .setResolveImageLayout(vk::ImageLayout::eGeneral);
-    vk::Rect2D area({0, 0}, {color.width, color.height});
+    const std::uint32_t width = color.widthOf(target.level);
+    const std::uint32_t height = color.heightOf(target.level);
+    vk::Rect2D area({0, 0}, {width, height});
     if (target.area) {
-        const std::int32_t left = std::clamp(target.area->x, 0, static_cast<std::int32_t>(color.width));
-        const std::int32_t top = std::clamp(target.area->y, 0, static_cast<std::int32_t>(color.height));
-        const std::int64_t right = std::clamp<std::int64_t>(std::int64_t{target.area->x} + target.area->width, left, color.width);
-        const std::int64_t bottom = std::clamp<std::int64_t>(std::int64_t{target.area->y} + target.area->height, top, color.height);
+        const std::int32_t left = std::clamp(target.area->x, 0, static_cast<std::int32_t>(width));
+        const std::int32_t top = std::clamp(target.area->y, 0, static_cast<std::int32_t>(height));
+        const std::int64_t right = std::clamp<std::int64_t>(std::int64_t{target.area->x} + target.area->width, left, width);
+        const std::int64_t bottom = std::clamp<std::int64_t>(std::int64_t{target.area->y} + target.area->height, top, height);
         area = vk::Rect2D({left, top}, {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(bottom - top)});
     }
     vk::RenderingInfo rendering = vk::RenderingInfo().setRenderArea(area).setLayerCount(1).setColorAttachments(colorAttachment);
@@ -216,7 +218,7 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
     if (target.depth) {
         depthAttachment.setImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*target.depth)).view)
             .setImageLayout(vk::ImageLayout::eGeneral)
-            .setLoadOp(load)
+            .setLoadOp(target.loadDepth ? vk::AttachmentLoadOp::eLoad : load)
             .setStoreOp(vk::AttachmentStoreOp::eStore)
             .setClearValue(vk::ClearDepthStencilValue(target.clearDepth, target.clearStencil));
         const vk::ImageAspectFlags aspect = static_cast<const VulkanImage&>(*Backend::Access::get(*target.depth)).aspect;
@@ -226,10 +228,10 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
             rendering.setPStencilAttachment(&depthAttachment);
     }
     pool.commands.beginRendering(rendering);
-    renderColor = *color.view;
+    renderColor = color.viewOf(target.level);
     renderArea = area;
     //! The viewport has a negative height, so clip space Y points up as in WebGPU, D3D and Metal, and one shader draws the same image on each backend.
-    pool.commands.setViewport(0, vk::Viewport(0, static_cast<float>(color.height), static_cast<float>(color.width), -static_cast<float>(color.height), 0, 1));
+    pool.commands.setViewport(0, vk::Viewport(0, static_cast<float>(height), static_cast<float>(width), -static_cast<float>(height), 0, 1));
     pool.commands.setScissor(0, area);
     pool.commands.setStencilReference(vk::StencilFaceFlagBits::eFrontAndBack, 0);
 }
@@ -312,20 +314,24 @@ void VulkanCommandList::traceRays(const VulkanRayTracingPipeline& tracing, const
     pool.commands.traceRaysKHR(found->second, tracing.missRegion, tracing.hitRegion, tracing.callableRegion, size.x, size.y, size.z);
 }
 
-void VulkanCommandList::copy(const Image& source, const Image& destination, const Rect& sourceRegion) {
+void VulkanCommandList::copy(const Image& source, const Image& destination, const Rect& sourceRegion, const std::uint32_t sourceLevel,
+                             const std::uint32_t destinationLevel) {
     const auto& from = static_cast<const VulkanImage&>(source);
     const auto& to = static_cast<const VulkanImage&>(destination);
-    const vk::ImageSubresourceLayers layers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+    const vk::ImageSubresourceLayers fromLayers(vk::ImageAspectFlagBits::eColor, sourceLevel, 0, 1);
+    const vk::ImageSubresourceLayers toLayers(vk::ImageAspectFlagBits::eColor, destinationLevel, 0, 1);
+    const std::uint32_t width = to.widthOf(destinationLevel);
+    const std::uint32_t height = to.heightOf(destinationLevel);
     const vk::Offset3D origin{sourceRegion.x, sourceRegion.y, 0};
     synchronizeCopy(std::array{getImageRange(from.image)}, std::array{getImageRange(to.image)});
-    if (sourceRegion.width == to.width && sourceRegion.height == to.height && from.format == to.format) {
+    if (sourceRegion.width == width && sourceRegion.height == height && from.format == to.format) {
         pool.commands.copyImage(from.image, vk::ImageLayout::eGeneral, to.image, vk::ImageLayout::eGeneral,
-                                vk::ImageCopy(layers, origin, layers, {}, {to.width, to.height, 1}));
+                                vk::ImageCopy(fromLayers, origin, toLayers, {}, {width, height, 1}));
         return;
     }
     const vk::Offset3D end{sourceRegion.x + static_cast<std::int32_t>(sourceRegion.width), sourceRegion.y + static_cast<std::int32_t>(sourceRegion.height), 1};
-    const vk::ImageBlit region(layers, {origin, end}, layers,
-                               {vk::Offset3D{}, vk::Offset3D{static_cast<std::int32_t>(to.width), static_cast<std::int32_t>(to.height), 1}});
+    const vk::ImageBlit region(fromLayers, {origin, end}, toLayers,
+                               {vk::Offset3D{}, vk::Offset3D{static_cast<std::int32_t>(width), static_cast<std::int32_t>(height), 1}});
     pool.commands.blitImage(from.image, vk::ImageLayout::eGeneral, to.image, vk::ImageLayout::eGeneral, region, vk::Filter::eLinear);
 }
 

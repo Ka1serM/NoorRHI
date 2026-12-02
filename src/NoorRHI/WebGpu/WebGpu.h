@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -106,6 +107,7 @@ struct BytePatch {
 
 struct WebGpuImage;
 struct WebGpuCommandList;
+struct RecordedCommand;
 struct WebGpuPlatform;
 struct WebGpuTimestampQuery;
 
@@ -142,8 +144,9 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     void release(std::uint64_t address, std::uint64_t size);
     //! The queue runs uploads before work that is submitted later, so released memory waits until each command list that was open at the release is closed.
     void retire(std::function<void()> release);
-    std::uint64_t openList();
-    void closeList(std::uint64_t id);
+    //! A list takes the vectors that the last closed list emptied, so recording a frame does not grow them again.
+    std::uint64_t openList(WebGpuCommandList& list);
+    void closeList(WebGpuCommandList& list);
     const wgpu::Buffer& getBuffer(std::uint64_t address) const { return heaps[address >> 32].buffer; }
     std::expected<void, Error> download(std::uint64_t size, const std::function<void(const wgpu::CommandEncoder&, const wgpu::Buffer&)>& record,
                                         const std::function<void(std::span<const std::byte>)>& read);
@@ -249,6 +252,9 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
 
     std::uint64_t nextListId = 1;
     std::set<std::uint64_t> openLists;
+    std::vector<RecordedCommand> spareCommands;
+    std::vector<std::byte> spareArguments;
+    std::vector<std::byte> spareUploads;
     std::deque<std::pair<std::uint64_t, std::function<void()>>> retired;
     std::uint64_t submitted = 0;
     std::atomic<std::uint64_t> completed = 0;
@@ -293,7 +299,7 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
     ~WebGpuImage() override;
 
     std::expected<void, Error> upload(std::span<const std::byte> levels, std::uint32_t levelCount) override;
-    std::expected<void, Error> download(std::uint32_t x, std::uint32_t y, std::uint32_t regionWidth, std::uint32_t regionHeight,
+    std::expected<void, Error> download(std::uint32_t x, std::uint32_t y, std::uint32_t regionWidth, std::uint32_t regionHeight, std::uint32_t level,
                                         std::span<std::byte> destination) override;
 
     std::expected<void, Error> generateLevels(const TextureRegion& region, std::uint32_t firstLevel, std::uint32_t levelCount);
@@ -301,7 +307,10 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
     //! An image in a sampled pool has the levels that its slot holds.
     std::uint32_t getPrimaryLevels() const { return texture || storageBinding != 0 ? mipLevels : sampled.levels; }
     bool needsShadowRefresh(const BindingSet& sampledPools) const { return shadowStale && sampledPools[sampled.binding]; }
-    wgpu::TextureView createView(const TextureRegion& region) const;
+    //! The view of one level of a region; it stays until the region moves, so a render pass does not make a new view each frame.
+    const wgpu::TextureView& viewOf(const TextureRegion& region, std::uint32_t level = 0) const;
+    std::uint32_t widthOf(std::uint32_t level) const { return std::max(width >> level, 1u); }
+    std::uint32_t heightOf(std::uint32_t level) const { return std::max(height >> level, 1u); }
     //! The view of the whole own texture that a bind group reads.
     wgpu::TextureView createGroupView() const;
 
@@ -319,6 +328,9 @@ struct WebGpuImage final : Image, std::enable_shared_from_this<WebGpuImage> {
     std::uint32_t storageBinding = 0;
     std::uint32_t storageLayer = 0;
     bool shadowStale = false;
+    mutable wgpu::Texture viewTexture;
+    mutable std::uint32_t viewLayer = 0;
+    mutable std::vector<wgpu::TextureView> views;
     //! A swapchain frame takes the surface texture only when its commands replay, because the texture ends when control returns to the browser.
     wgpu::Surface surface;
     bool surfaceShown = false;
@@ -417,6 +429,8 @@ struct BeginRenderCommand {
     std::uint32_t clearStencil = 0;
     bool keepColor = true;
     bool keepDepth = true;
+    bool loadDepth = false;
+    std::uint32_t level = 0;
     std::shared_ptr<WebGpuTimestampQuery> beginQuery;
     std::shared_ptr<WebGpuTimestampQuery> endQuery;
     std::vector<CountJob> counts;
@@ -447,6 +461,8 @@ struct CopyCommand {
     std::shared_ptr<const WebGpuImage> source;
     std::shared_ptr<WebGpuImage> destination;
     Rect region;
+    std::uint32_t sourceLevel = 0;
+    std::uint32_t destinationLevel = 0;
 };
 
 struct BufferCopyCommand {
@@ -507,7 +523,7 @@ struct WebGpuCommandList final : CommandList {
     void drawIndexed(const GraphicsPipeline& pipeline, std::uint64_t indices, std::uint32_t indexCount, std::uint32_t instanceCount,
                      std::span<const std::byte> arguments) override;
     void drawIndirect(const GraphicsPipeline& pipeline, const IndirectDraw& draw, std::span<const std::byte> arguments) override;
-    void copy(const Image& source, const Image& destination, const Rect& sourceRegion) override;
+    void copy(const Image& source, const Image& destination, const Rect& sourceRegion, std::uint32_t sourceLevel, std::uint32_t destinationLevel) override;
     void copy(std::uint64_t address, const Image& destination, std::uint32_t level) override;
     void upload(std::uint64_t address, std::span<const std::byte> data) override;
     void download(std::uint64_t address, Readback& readback, std::size_t bytes) override;
