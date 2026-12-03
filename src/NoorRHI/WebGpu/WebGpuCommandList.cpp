@@ -208,6 +208,21 @@ void WebGpuCommandList::patch(const std::uint64_t address, const std::span<const
     }
 }
 
+void WebGpuCommandList::upload(const Image& destination, const std::uint32_t level, const std::span<const std::byte> texels) {
+    std::shared_ptr<WebGpuImage> to = getImage(destination);
+    const FormatInfo info = getFormatInfo(to->format);
+    const std::uint32_t width = std::max(to->width >> level, 1u);
+    const std::uint32_t rows = (std::max(to->height >> level, 1u) + info.blockExtent - 1) / info.blockExtent;
+    const std::size_t rowBytes = texels.size() / rows;
+    const std::size_t pitch = getCopyRowPitch(to->format, width);
+    //! A buffer-to-texture copy starts at a multiple of the texel block size, and 256 is a multiple of every block size.
+    const std::size_t offset = alignUp(uploads.size(), 256);
+    uploads.resize(offset + pitch * rows);
+    for (std::uint32_t row = 0; row < rows; ++row)
+        std::memcpy(uploads.data() + offset + row * pitch, texels.data() + row * rowBytes, rowBytes);
+    commands.emplace_back(ImageUploadCommand{std::move(to), level, offset});
+}
+
 void WebGpuCommandList::upload(const std::uint64_t address, const std::span<const std::byte> data) {
     if (!check(address >= heapReservedBytes && (address >> 32) < device->heaps.size(), ErrorCode::InvalidArgument,
                "the upload range is not inside a buffer of this device"))
@@ -612,30 +627,37 @@ struct Replayer {
         return {};
     }
 
-    std::expected<void, Error> operator()(const BufferCopyCommand& command) {
+    //! The rows of the level start at multiples of getCopyRowPitch from offset.
+    void copyToImage(const wgpu::Buffer& buffer, const std::uint64_t offset, const WebGpuImage& to, const std::uint32_t level) {
         endCompute();
-        const WebGpuImage& to = *command.destination;
-        if (command.level >= to.mipLevels)
-            return {};
+        if (level >= to.mipLevels)
+            return;
         const FormatInfo info = getFormatInfo(to.format);
-        const std::uint32_t width = std::max(to.width >> command.level, 1u);
-        const std::uint32_t height = std::max(to.height >> command.level, 1u);
+        const std::uint32_t width = std::max(to.width >> level, 1u);
+        const std::uint32_t height = std::max(to.height >> level, 1u);
         const std::uint32_t columns = (width + info.blockExtent - 1) / info.blockExtent;
         const std::uint32_t rows = (height + info.blockExtent - 1) / info.blockExtent;
-        const wgpu::TexelCopyBufferInfo source{
-            .layout = {.offset = command.address & addressOffsetMask, .bytesPerRow = getCopyRowPitch(to.format, width), .rowsPerImage = rows},
-            .buffer = device.getBuffer(command.address)};
+        const wgpu::TexelCopyBufferInfo source{.layout = {.offset = offset, .bytesPerRow = getCopyRowPitch(to.format, width), .rowsPerImage = rows},
+                                               .buffer = buffer};
         const wgpu::Extent3D extent{columns * info.blockExtent, rows * info.blockExtent, 1};
         std::vector<TextureRegion> regions;
-        if (command.level < to.getPrimaryLevels())
+        if (level < to.getPrimaryLevels())
             regions.push_back(device.getPrimary(to));
-        if (to.isShadowed() && command.level < to.sampled.levels)
+        if (to.isShadowed() && level < to.sampled.levels)
             regions.push_back(device.getSampled(to));
         for (const TextureRegion& region : regions) {
-            const wgpu::TexelCopyTextureInfo target{
-                .texture = region.texture, .mipLevel = command.level, .origin = {region.x >> command.level, region.y >> command.level, region.layer}};
+            const wgpu::TexelCopyTextureInfo target{.texture = region.texture, .mipLevel = level, .origin = {region.x >> level, region.y >> level, region.layer}};
             encoder.CopyBufferToTexture(&source, &target, &extent);
         }
+    }
+
+    std::expected<void, Error> operator()(const BufferCopyCommand& command) {
+        copyToImage(device.getBuffer(command.address), command.address & addressOffsetMask, *command.destination, command.level);
+        return {};
+    }
+
+    std::expected<void, Error> operator()(const ImageUploadCommand& command) {
+        copyToImage(device.staging, command.stagingOffset, *command.destination, command.level);
         return {};
     }
 

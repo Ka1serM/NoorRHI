@@ -291,6 +291,20 @@ void CommandList::uploadBytes(const std::uint64_t address, const std::span<const
     list->upload(address, data);
 }
 
+void CommandList::upload(const Image& image, const std::uint32_t level, const std::span<const std::byte> texels) {
+    Backend::CommandList* list = getRecording(backend);
+    if (!list || !list->check(Backend::Access::get(image) != nullptr, ErrorCode::InvalidArgument, "upload needs an open image")
+        || !list->check(!list->rendering, ErrorCode::InvalidState, "upload is not allowed inside beginRender"))
+        return;
+    const FormatInfo info = getFormatInfo(image.getFormat());
+    const bool fits = level < image.getMipLevels()
+                      && texels.size() == getLevelByteSize(image.getFormat(), std::max(image.getWidth() >> level, 1u), std::max(image.getHeight() >> level, 1u));
+    if (!list->check(fits, ErrorCode::InvalidArgument, "the upload must hold exactly one level of the image")
+        || !list->check(!info.depth && image.getSamples() == 1, ErrorCode::InvalidArgument, "upload works on single-sampled color images"))
+        return;
+    list->upload(*Backend::Access::get(image), level, texels);
+}
+
 void CommandList::downloadBytes(const std::uint64_t address, Backend::Readback& readback, const std::size_t bytes) {
     Backend::CommandList* list = getRecording(backend);
     if (!list || !list->check(!list->rendering, ErrorCode::InvalidState, "download is not allowed inside beginRender"))

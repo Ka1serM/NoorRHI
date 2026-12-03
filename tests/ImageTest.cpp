@@ -72,6 +72,40 @@ TEST_CASE("mip chains upload as one block") {
     CHECK(std::equal(level->begin(), level->end(), chain.begin()));
 }
 
+TEST_CASE("a list uploads levels in its order") {
+    Device* device = Test::getDevice();
+    REQUIRE(device);
+    constexpr std::uint32_t width = 37;
+    constexpr std::uint32_t height = 21;
+    Image image;
+    Image copied;
+    REQUIRE_OK(image.open(*device, {.width = width, .height = height, .mipLevels = 2}));
+    REQUIRE_OK(copied.open(*device, {.width = width, .height = height}));
+    const std::vector<std::uint32_t> base = makePattern(width, height, 3);
+    const std::vector<std::uint32_t> second = makePattern(width / 2, height / 2, 5);
+    const std::vector<std::uint32_t> later = makePattern(width, height, 9);
+
+    CommandList list(*device);
+    list.upload(image, 0, std::as_bytes(std::span(base)));
+    list.upload(image, 1, std::as_bytes(std::span(second)));
+    list.copy(image, copied);
+    list.upload(image, 0, std::as_bytes(std::span(later)));
+    REQUIRE_OK(Test::execute(*device, std::move(list)));
+    std::expected<std::vector<std::uint32_t>, Error> first = Test::downloadTexels(copied);
+    REQUIRE_OK(first);
+    CHECK(*first == base);
+    std::expected<std::vector<std::uint32_t>, Error> last = Test::downloadTexels(image);
+    REQUIRE_OK(last);
+    CHECK(*last == later);
+    std::vector<std::uint32_t> level(second.size());
+    REQUIRE_OK(image.download(std::as_writable_bytes(std::span(level)), 1));
+    CHECK(level == second);
+
+    CommandList wrong(*device);
+    wrong.upload(image, 0, std::as_bytes(std::span(second)));
+    CHECK(wrong.getError().has_value());
+}
+
 TEST_CASE("copies take a source region and scale when the sizes differ") {
     Device* device = Test::getDevice();
     REQUIRE(device);

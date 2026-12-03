@@ -477,6 +477,12 @@ struct BufferCopyCommand {
     std::uint32_t level = 0;
 };
 
+struct ImageUploadCommand {
+    std::shared_ptr<WebGpuImage> destination;
+    std::uint32_t level = 0;
+    std::uint64_t stagingOffset = 0;
+};
+
 struct UploadCommand {
     std::uint64_t address = 0;
     std::uint64_t stagingOffset = 0;
@@ -509,7 +515,7 @@ struct BindGroupCommand {
 };
 
 struct RecordedCommand : std::variant<DispatchCommand, ConcurrentCommand, BeginRenderCommand, EndRenderCommand, ScissorCommand, StencilReferenceCommand,
-                                      DrawCommand, CopyCommand, BufferCopyCommand, UploadCommand, DownloadCommand, PatchCommand, TimestampCommand, LabelCommand,
+                                      DrawCommand, CopyCommand, BufferCopyCommand, ImageUploadCommand, UploadCommand, DownloadCommand, PatchCommand, TimestampCommand, LabelCommand,
                                       BindGroupCommand> {
     using variant::variant;
 };
@@ -532,6 +538,7 @@ struct WebGpuCommandList final : CommandList {
     void copy(const Image& source, const Image& destination, const Rect& sourceRegion, std::uint32_t sourceLevel, std::uint32_t destinationLevel) override;
     void copy(std::uint64_t address, const Image& destination, std::uint32_t level) override;
     void upload(std::uint64_t address, std::span<const std::byte> data) override;
+    void upload(const Image& destination, std::uint32_t level, std::span<const std::byte> texels) override;
     void download(std::uint64_t address, Readback& readback, std::size_t bytes) override;
     void beginTimestamp(TimestampQuery& query) override;
     void endTimestamp(TimestampQuery& query) override;

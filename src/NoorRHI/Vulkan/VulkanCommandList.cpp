@@ -359,6 +359,17 @@ void VulkanCommandList::copy(const std::uint64_t address, const Image& destinati
         vk::BufferImageCopy(buffer->offset, rowLength, 0, vk::ImageSubresourceLayers(to.aspect, level, 0, 1), vk::Offset3D{}, vk::Extent3D{width, height, 1}));
 }
 
+void VulkanCommandList::upload(const Image& destination, const std::uint32_t level, const std::span<const std::byte> texels) {
+    const auto& to = static_cast<const VulkanImage&>(destination);
+    std::expected<Placement, Error> staged = place(texels);
+    if (!staged)
+        return static_cast<void>(check(false, staged.error().code, staged.error().message));
+    synchronizeCopy({}, std::array{getImageRange(to.image)});
+    const vk::Extent3D extent{std::max(to.width >> level, 1u), std::max(to.height >> level, 1u), 1};
+    pool.commands.copyBufferToImage(staged->buffer, to.image, vk::ImageLayout::eGeneral,
+                                    vk::BufferImageCopy(staged->offset, 0, 0, vk::ImageSubresourceLayers(to.aspect, level, 0, 1), vk::Offset3D{}, extent));
+}
+
 void VulkanCommandList::upload(const std::uint64_t address, const std::span<const std::byte> data) {
     const std::optional<BufferRange> buffer = device->findBuffer(address);
     if (!check(buffer.has_value() && data.size() <= buffer->size, ErrorCode::InvalidArgument, "the upload range is not inside a buffer of this device"))

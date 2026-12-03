@@ -142,6 +142,8 @@ public:
             return setError(ErrorCode::InvalidArgument, "the upload range exceeds the buffer");
         uploadBytes(buffer.getPtr().getAddress() + offset * sizeof(T), std::as_bytes(data));
     }
+    //! Writes the tightly packed texels of one level; the copy runs in the order of the list, so later commands see the texels.
+    void upload(const Image& image, std::uint32_t level, std::span<const std::byte> texels);
     //! Copies readback.getSize() elements from offset; Readback::isReady tells when the CPU can read them.
     template <class T>
     void download(const Buffer<T>& buffer, Readback<T>& readback, const std::size_t offset = 0) {

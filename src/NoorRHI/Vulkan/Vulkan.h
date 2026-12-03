@@ -412,6 +412,7 @@ struct VulkanCommandList final : CommandList {
     void copy(const Image& source, const Image& destination, const Rect& sourceRegion, std::uint32_t sourceLevel, std::uint32_t destinationLevel) override;
     void copy(std::uint64_t address, const Image& destination, std::uint32_t level) override;
     void upload(std::uint64_t address, std::span<const std::byte> data) override;
+    void upload(const Image& destination, std::uint32_t level, std::span<const std::byte> texels) override;
     void download(std::uint64_t address, Readback& readback, std::size_t bytes) override;
     void beginTimestamp(TimestampQuery& query) override;
     void endTimestamp(TimestampQuery& query) override;

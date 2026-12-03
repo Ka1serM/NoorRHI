@@ -234,6 +234,7 @@ struct CommandList {
     virtual void copy(const Image& source, const Image& destination, const Rect& sourceRegion, std::uint32_t sourceLevel, std::uint32_t destinationLevel) = 0;
     virtual void copy(std::uint64_t address, const Image& destination, std::uint32_t level) = 0;
     virtual void upload(std::uint64_t address, std::span<const std::byte> data) = 0;
+    virtual void upload(const Image& destination, std::uint32_t level, std::span<const std::byte> texels) = 0;
     virtual void download(std::uint64_t address, Readback& readback, std::size_t bytes) = 0;
     virtual void beginTimestamp(TimestampQuery& query) = 0;
     virtual void endTimestamp(TimestampQuery& query) = 0;
