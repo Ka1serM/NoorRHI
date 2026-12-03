@@ -419,10 +419,16 @@ struct CountJob {
     std::uint32_t maxDraws = 0;
 };
 
+struct RenderColor {
+    std::shared_ptr<WebGpuImage> color;
+    std::shared_ptr<WebGpuImage> resolve;
+};
+
 struct BeginRenderCommand {
     std::shared_ptr<WebGpuImage> color;
     std::shared_ptr<WebGpuImage> depth;
     std::shared_ptr<WebGpuImage> resolve;
+    std::vector<RenderColor> moreColors;
     bool clear = true;
     float4 clearColor;
     float clearDepth = 1.0f;

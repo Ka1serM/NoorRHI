@@ -32,15 +32,25 @@ bool isAligned(const std::uint64_t address) {
     return address % 4 == 0;
 }
 
+bool checkResolve(Backend::CommandList& list, const Image& color, const Image* resolve, const std::uint32_t level) {
+    if (!resolve)
+        return true;
+    return list.check(*resolve && color.getSamples() > 1 && resolve->getSamples() == 1 && matches(*resolve, color, level)
+                          && resolve->getFormat() == color.getFormat() && hasUsage(resolve->getUsage(), ImageUsage::ColorAttachment),
+                      ErrorCode::InvalidArgument,
+                      "the resolve image needs a multisampled color image and a single-sampled ColorAttachment image of the same size and format");
+}
+
 bool checkDraw(Backend::CommandList& list, const GraphicsPipeline& pipeline) {
     if (!list.check(list.rendering, ErrorCode::InvalidState, "draws must be inside beginRender and endRender"))
         return false;
     const Backend::GraphicsPipeline& graphics = *Backend::Access::get(pipeline);
     if (!list.check(graphics.ready, ErrorCode::InvalidState, "the graphics pipeline is still compiling or failed to compile"))
         return false;
-    return list.check(graphics.colorFormat == list.render.colorFormat && graphics.depthFormat == list.render.depthFormat
+    return list.check(graphics.colorFormat == list.render.colorFormat && graphics.colorCount == list.render.colorCount
+                          && graphics.moreColorFormats == list.render.moreColorFormats && graphics.depthFormat == list.render.depthFormat
                           && graphics.samples == list.render.samples,
-                      ErrorCode::InvalidArgument, "the color format, depth format and sample count of the pipeline are not those of the render target");
+                      ErrorCode::InvalidArgument, "the color formats, depth format and sample count of the pipeline are not those of the render target");
 }
 
 }
@@ -112,14 +122,30 @@ void CommandList::beginRender(const RenderTarget& target) {
                             && target.depth->getSamples() == color.getSamples(),
                         ErrorCode::InvalidArgument, "the depth image needs DepthAttachment usage and the size and sample count of the color image"))
         return;
-    if (target.resolve
-        && !list->check(*target.resolve && color.getSamples() > 1 && target.resolve->getSamples() == 1 && matches(*target.resolve, color, 0)
-                            && target.resolve->getFormat() == color.getFormat() && hasUsage(target.resolve->getUsage(), ImageUsage::ColorAttachment),
-                        ErrorCode::InvalidArgument,
-                        "the resolve image needs a multisampled color image and a single-sampled ColorAttachment image of the same size and format"))
+    if (!checkResolve(*list, color, target.resolve, level))
         return;
-    list->render = {color.getFormat(), target.depth ? target.depth->getFormat() : ImageFormat::Undefined, color.getSamples(), widthOf(color, level),
-                    heightOf(color, level), target.resolve != nullptr};
+    if (!list->check(target.moreColors.size() < maxColorTargets, ErrorCode::InvalidArgument, "a render target has at most 8 color targets"))
+        return;
+    Backend::RenderInfo render{.colorFormat = color.getFormat(),
+                               .colorCount = static_cast<std::uint32_t>(target.moreColors.size()) + 1,
+                               .depthFormat = target.depth ? target.depth->getFormat() : ImageFormat::Undefined,
+                               .samples = color.getSamples(),
+                               .width = widthOf(color, level),
+                               .height = heightOf(color, level),
+                               .resolved = target.resolve != nullptr};
+    for (std::size_t index = 0; index < target.moreColors.size(); ++index) {
+        const ColorTarget& more = target.moreColors[index];
+        if (!list->check(more.color && *more.color && hasUsage(more.color->getUsage(), ImageUsage::ColorAttachment) && level < more.color->getMipLevels()
+                             && widthOf(*more.color, level) == render.width && heightOf(*more.color, level) == render.height
+                             && more.color->getSamples() == color.getSamples() && (more.resolve != nullptr) == render.resolved,
+                         ErrorCode::InvalidArgument,
+                         "each further color target needs a ColorAttachment image with the level, size and sample count of the first, and a resolve image "
+                         "when the first has one")
+            || !checkResolve(*list, *more.color, more.resolve, level))
+            return;
+        render.moreColorFormats[index] = more.color->getFormat();
+    }
+    list->render = render;
     list->beginRender(target);
     list->rendering = true;
 }
@@ -130,11 +156,11 @@ void CommandList::endRender(const RenderEnd& end) {
         return;
     const Backend::RenderInfo& render = list->render;
     if (end.resolve
-        && !list->check(*end.resolve && !render.resolved && render.samples > 1 && end.resolve->getSamples() == 1 && end.resolve->getWidth() == render.width
-                            && end.resolve->getHeight() == render.height && end.resolve->getFormat() == render.colorFormat
-                            && hasUsage(end.resolve->getUsage(), ImageUsage::ColorAttachment),
+        && !list->check(*end.resolve && render.colorCount == 1 && !render.resolved && render.samples > 1 && end.resolve->getSamples() == 1
+                            && end.resolve->getWidth() == render.width && end.resolve->getHeight() == render.height
+                            && end.resolve->getFormat() == render.colorFormat && hasUsage(end.resolve->getUsage(), ImageUsage::ColorAttachment),
                         ErrorCode::InvalidArgument,
-                        "the resolve image of endRender needs a pass with a multisampled color image and no resolve image, and a single-sampled "
+                        "the resolve image of endRender needs a pass with one multisampled color image and no resolve image, and a single-sampled "
                         "ColorAttachment image of the same size and format"))
         return;
     list->endRender(end);

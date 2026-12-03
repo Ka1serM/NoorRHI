@@ -158,6 +158,49 @@ TEST_CASE("multisampled targets resolve into single-sampled images") {
     CHECK(multisampled->download(std::as_writable_bytes(std::span(*texels))).error().code == ErrorCode::InvalidArgument);
 }
 
+TEST_CASE("a pass draws into two multisampled color targets and resolves both") {
+    Device* device = Test::getDevice();
+    REQUIRE(device);
+    constexpr std::array moreFormats{ImageFormat::R8Unorm};
+    GraphicsPipelineDesc desc = makeDesc(Raster::twoTargetsMain);
+    desc.samples = 4;
+    desc.moreColorFormats = moreFormats;
+    GraphicsPipeline pipeline;
+    REQUIRE_OK(pipeline.open(*device, desc));
+    GraphicsPipeline single;
+    GraphicsPipelineDesc oneTarget = makeDesc(Raster::colorMain);
+    oneTarget.samples = 4;
+    REQUIRE_OK(single.open(*device, oneTarget));
+    std::expected<Image, Error> multisampled = openTarget(*device, 4);
+    std::expected<Image, Error> resolved = openTarget(*device);
+    REQUIRE_OK(multisampled);
+    REQUIRE_OK(resolved);
+    Image secondMultisampled;
+    Image secondResolved;
+    REQUIRE_OK(
+        secondMultisampled.open(*device, {.width = size, .height = size, .format = ImageFormat::R8Unorm, .usage = ImageUsage::ColorAttachment, .samples = 4}));
+    REQUIRE_OK(secondResolved.open(
+        *device, {.width = size, .height = size, .format = ImageFormat::R8Unorm, .usage = ImageUsage::ColorAttachment | ImageUsage::Sampled}));
+    const std::array more{ColorTarget{.color = &secondMultisampled, .resolve = &secondResolved}};
+
+    CommandList list(*device);
+    list.beginRender({.color = &*multisampled, .resolve = &*resolved, .moreColors = more});
+    list.draw(pipeline, 3, 1, makeArguments({0.0f, 0.0f, 1.0f, 1.0f}));
+    list.endRender();
+    REQUIRE_OK(Test::execute(*device, std::move(list)));
+    std::expected<std::vector<std::uint32_t>, Error> texels = Test::downloadTexels(*resolved);
+    REQUIRE_OK(texels);
+    CHECK(std::ranges::all_of(*texels, [](const std::uint32_t texel) { return texel == 0xffff0000u; }));
+    std::vector<std::uint8_t> second(std::size_t{size} * size);
+    REQUIRE_OK(secondResolved.download(std::as_writable_bytes(std::span(second))));
+    CHECK(std::ranges::all_of(second, [](const std::uint8_t texel) { return texel == 0xffu; }));
+
+    CommandList mismatched(*device);
+    mismatched.beginRender({.color = &*multisampled, .resolve = &*resolved, .moreColors = more});
+    mismatched.draw(single, 3, 1, makeArguments({1.0f, 1.0f, 1.0f, 1.0f}));
+    CHECK(mismatched.getError()->code == ErrorCode::InvalidArgument);
+}
+
 TEST_CASE("textures sample with repeat, mirror and clamp modes") {
     Device* device = Test::getDevice();
     REQUIRE(device);

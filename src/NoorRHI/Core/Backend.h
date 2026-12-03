@@ -112,8 +112,12 @@ struct ComputePipeline : Compilation {
     BindLayouts layouts;
 };
 
+using MoreColorFormats = std::array<ImageFormat, maxColorTargets - 1>;
+
 struct GraphicsPipeline : Compilation {
     ImageFormat colorFormat = ImageFormat::Undefined;
+    MoreColorFormats moreColorFormats{};
+    std::uint32_t colorCount = 1;
     ImageFormat depthFormat = ImageFormat::Undefined;
     std::uint32_t samples = 1;
     BindLayouts layouts;
@@ -121,6 +125,8 @@ struct GraphicsPipeline : Compilation {
 
 struct RenderInfo {
     ImageFormat colorFormat = ImageFormat::Undefined;
+    MoreColorFormats moreColorFormats{};
+    std::uint32_t colorCount = 1;
     ImageFormat depthFormat = ImageFormat::Undefined;
     std::uint32_t samples = 1;
     std::uint32_t width = 0;

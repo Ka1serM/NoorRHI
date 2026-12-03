@@ -91,6 +91,8 @@ void WebGpuCommandList::beginRender(const RenderTarget& target) {
         begin.depth = getImage(*Backend::Access::get(*target.depth));
     if (target.resolve)
         begin.resolve = getImage(*Backend::Access::get(*target.resolve));
+    for (const ColorTarget& more : target.moreColors)
+        begin.moreColors.push_back({getImage(*Backend::Access::get(*more.color)), more.resolve ? getImage(*Backend::Access::get(*more.resolve)) : nullptr});
     begin.clear = target.clear;
     begin.clearColor = target.clearColor;
     begin.clearDepth = target.clearDepth;
@@ -424,14 +426,20 @@ struct Replayer {
             && (std::max(color.texture.GetWidth() >> level, 1u) != command.depth->width || std::max(color.texture.GetHeight() >> level, 1u) != command.depth->height))
             return fail(ErrorCode::Unsupported, "on WebGPU a storage color image cannot share a render pass with a depth image");
         const wgpu::LoadOp load = command.clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load;
-        wgpu::RenderPassColorAttachment colorAttachment{
-            .view = command.color->viewOf(color, level),
-            .loadOp = load,
-            .storeOp = command.keepColor ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard,
-            .clearValue = {command.clearColor.x, command.clearColor.y, command.clearColor.z, command.clearColor.w},
+        const auto attachmentOf = [&](WebGpuImage& image, const TextureRegion& region, WebGpuImage* resolve) {
+            return wgpu::RenderPassColorAttachment{
+                .view = image.viewOf(region, level),
+                .resolveTarget = resolve ? resolve->viewOf(device.getPrimary(*resolve)) : wgpu::TextureView(),
+                .loadOp = load,
+                .storeOp = command.keepColor ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard,
+                .clearValue = {command.clearColor.x, command.clearColor.y, command.clearColor.z, command.clearColor.w},
+            };
         };
-        if (command.resolve)
-            colorAttachment.resolveTarget = command.resolve->viewOf(device.getPrimary(*command.resolve));
+        std::array<wgpu::RenderPassColorAttachment, maxColorTargets> colorAttachments{attachmentOf(*command.color, color, command.resolve.get())};
+        for (std::size_t index = 0; index < command.moreColors.size(); ++index) {
+            const RenderColor& more = command.moreColors[index];
+            colorAttachments[index + 1] = attachmentOf(*more.color, device.getPrimary(*more.color), more.resolve.get());
+        }
         const wgpu::StoreOp depthStore = command.keepDepth ? wgpu::StoreOp::Store : wgpu::StoreOp::Discard;
         const wgpu::LoadOp depthLoad = command.loadDepth ? wgpu::LoadOp::Load : load;
         wgpu::RenderPassDepthStencilAttachment depthAttachment;
@@ -452,8 +460,8 @@ struct Replayer {
         wgpu::PassTimestampWrites timestamps;
         if (query)
             timestamps = getTimestampWrites(query->querySet, command.beginQuery != nullptr, command.endQuery != nullptr);
-        const wgpu::RenderPassDescriptor descriptor{.colorAttachmentCount = 1,
-                                                    .colorAttachments = &colorAttachment,
+        const wgpu::RenderPassDescriptor descriptor{.colorAttachmentCount = command.moreColors.size() + 1,
+                                                    .colorAttachments = colorAttachments.data(),
                                                     .depthStencilAttachment = command.depth ? &depthAttachment : nullptr,
                                                     .timestampWrites = query ? &timestamps : nullptr};
         render = encoder.BeginRenderPass(&descriptor);
@@ -478,6 +486,11 @@ struct Replayer {
             pass->resolve->shadowStale = true;
         if (pass->endQuery)
             resolve(pass->endQuery);
+        for (const RenderColor& more : pass->moreColors) {
+            more.color->shadowStale = true;
+            if (more.resolve)
+                more.resolve->shadowStale = true;
+        }
         pass = nullptr;
         return {};
     }
@@ -705,6 +718,11 @@ std::expected<void, Error> WebGpuDevice::replay(const WebGpuCommandList& list, c
             lendSurface(*begin->color);
             if (begin->resolve)
                 lendSurface(*begin->resolve);
+            for (const RenderColor& more : begin->moreColors) {
+                lendSurface(*more.color);
+                if (more.resolve)
+                    lendSurface(*more.resolve);
+            }
         }
         if (const auto* copy = std::get_if<CopyCommand>(&command))
             lendSurface(*copy->destination);

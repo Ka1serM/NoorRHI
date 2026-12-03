@@ -192,17 +192,23 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
     synchronize(renderStages, renderReadStages);
     const auto& color = static_cast<const VulkanImage&>(*Backend::Access::get(*target.color));
     const vk::AttachmentLoadOp load = target.clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
-    vk::RenderingAttachmentInfo colorAttachment =
-        vk::RenderingAttachmentInfo()
-            .setImageView(color.viewOf(target.level))
-            .setImageLayout(vk::ImageLayout::eGeneral)
-            .setLoadOp(load)
-            .setStoreOp(vk::AttachmentStoreOp::eStore)
-            .setClearValue(vk::ClearColorValue(std::array{target.clearColor.x, target.clearColor.y, target.clearColor.z, target.clearColor.w}));
-    if (target.resolve)
-        colorAttachment.setResolveMode(vk::ResolveModeFlagBits::eAverage)
-            .setResolveImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*target.resolve)).view)
-            .setResolveImageLayout(vk::ImageLayout::eGeneral);
+    const auto attachmentOf = [&](const NoorRHI::Image& image, const NoorRHI::Image* resolve) {
+        vk::RenderingAttachmentInfo attachment =
+            vk::RenderingAttachmentInfo()
+                .setImageView(static_cast<const VulkanImage&>(*Backend::Access::get(image)).viewOf(target.level))
+                .setImageLayout(vk::ImageLayout::eGeneral)
+                .setLoadOp(load)
+                .setStoreOp(vk::AttachmentStoreOp::eStore)
+                .setClearValue(vk::ClearColorValue(std::array{target.clearColor.x, target.clearColor.y, target.clearColor.z, target.clearColor.w}));
+        if (resolve)
+            attachment.setResolveMode(vk::ResolveModeFlagBits::eAverage)
+                .setResolveImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*resolve)).view)
+                .setResolveImageLayout(vk::ImageLayout::eGeneral);
+        return attachment;
+    };
+    std::array<vk::RenderingAttachmentInfo, maxColorTargets> colorAttachments{attachmentOf(*target.color, target.resolve)};
+    for (std::size_t index = 0; index < target.moreColors.size(); ++index)
+        colorAttachments[index + 1] = attachmentOf(*target.moreColors[index].color, target.moreColors[index].resolve);
     const std::uint32_t width = color.widthOf(target.level);
     const std::uint32_t height = color.heightOf(target.level);
     vk::Rect2D area({0, 0}, {width, height});
@@ -213,7 +219,9 @@ void VulkanCommandList::beginRender(const RenderTarget& target) {
         const std::int64_t bottom = std::clamp<std::int64_t>(std::int64_t{target.area->y} + target.area->height, top, height);
         area = vk::Rect2D({left, top}, {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(bottom - top)});
     }
-    vk::RenderingInfo rendering = vk::RenderingInfo().setRenderArea(area).setLayerCount(1).setColorAttachments(colorAttachment);
+    vk::RenderingInfo rendering =
+        vk::RenderingInfo().setRenderArea(area).setLayerCount(1).setColorAttachmentCount(static_cast<std::uint32_t>(target.moreColors.size()) + 1);
+    rendering.setPColorAttachments(colorAttachments.data());
     vk::RenderingAttachmentInfo depthAttachment;
     if (target.depth) {
         depthAttachment.setImageView(*static_cast<const VulkanImage&>(*Backend::Access::get(*target.depth)).view)

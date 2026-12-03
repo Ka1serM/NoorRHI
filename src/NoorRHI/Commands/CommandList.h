@@ -26,6 +26,11 @@ struct Access;
 struct CommandList;
 }
 
+struct ColorTarget {
+    const Image* color = nullptr;
+    const Image* resolve = nullptr;
+};
+
 struct RenderTarget {
     const Image* color = nullptr;
     const Image* depth = nullptr;
@@ -40,6 +45,8 @@ struct RenderTarget {
     bool loadDepth = false;
     //! The mip level of the color image that the pass draws into; the depth image has the size of that level.
     std::uint32_t level = 0;
+    //! The color targets after the first; they share its clear, clear color and level, and the fragment shader writes them at locations 1 and up.
+    std::span<const ColorTarget> moreColors;
 };
 
 //! A pass that does not know at its start that it is the last one gives its resolve image at its end.

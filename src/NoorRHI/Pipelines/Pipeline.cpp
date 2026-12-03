@@ -36,6 +36,15 @@ std::expected<void, Error> checkGraphicsPipelineDesc(const GraphicsPipelineDesc&
         return fail(ErrorCode::InvalidArgument, "stencil operations need the D32FloatS8Uint or S8Uint format");
     if (color.integer && desc.state.blend != BlendMode::Opaque)
         return fail(ErrorCode::InvalidArgument, "integer color formats cannot blend");
+    if (desc.moreColorFormats.size() >= maxColorTargets)
+        return fail(ErrorCode::InvalidArgument, "a graphics pipeline has at most 8 color targets");
+    for (const ImageFormat format : desc.moreColorFormats) {
+        const FormatInfo more = getFormatInfo(format);
+        if (format == ImageFormat::Undefined || more.depth || more.blockExtent > 1)
+            return fail(ErrorCode::InvalidArgument, "each color format of a graphics pipeline must be a renderable color format");
+        if (more.integer && desc.state.blend != BlendMode::Opaque)
+            return fail(ErrorCode::InvalidArgument, "integer color formats cannot blend");
+    }
     return {};
 }
 
@@ -53,6 +62,8 @@ std::expected<std::array<std::span<const BindingKind>, maxBindGroups>, Error> ge
 
 void setTarget(GraphicsPipeline& pipeline, const GraphicsPipelineDesc& desc) {
     pipeline.colorFormat = desc.colorFormat;
+    std::ranges::copy(desc.moreColorFormats, pipeline.moreColorFormats.begin());
+    pipeline.colorCount = static_cast<std::uint32_t>(desc.moreColorFormats.size()) + 1;
     pipeline.depthFormat = desc.depthFormat;
     pipeline.samples = desc.samples;
 }

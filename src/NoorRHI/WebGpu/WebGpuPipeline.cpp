@@ -299,8 +299,9 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     if (desc.state.polygon != PolygonMode::Fill)
         return fail(ErrorCode::Unsupported, "WebGPU draws only filled polygons");
     auto& owner = static_cast<WebGpuDevice&>(*Backend::Access::get(device));
-    if (!owner.isRenderable(desc.colorFormat))
-        return fail(ErrorCode::Unsupported, "the WebGPU device cannot render to the color format of the pipeline");
+    if (!owner.isRenderable(desc.colorFormat)
+        || !std::ranges::all_of(desc.moreColorFormats, [&](const ImageFormat format) { return owner.isRenderable(format); }))
+        return fail(ErrorCode::Unsupported, "the WebGPU device cannot render to a color format of the pipeline");
     std::expected<Backend::WebGpuShaderModule, Error> vertex = createModule(owner, desc.vertex);
     if (!vertex)
         return std::unexpected(std::move(vertex.error()));
@@ -318,13 +319,17 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     if (!layout)
         return std::unexpected(std::move(layout.error()));
     const bool usesDepth = desc.depthFormat != ImageFormat::Undefined;
-    const wgpu::TextureFormat colorFormat = getWebGpuFormat(desc.colorFormat);
-
     const wgpu::BlendState blend = getBlendState(desc.state.blend);
-    const wgpu::ColorTargetState target{.format = colorFormat,
-                                        .blend = desc.state.blend == BlendMode::Opaque ? nullptr : &blend,
-                                        .writeMask = desc.state.colorWrite ? wgpu::ColorWriteMask::All : wgpu::ColorWriteMask::None};
-    const wgpu::FragmentState fragmentState{.module = fragment->module, .entryPoint = getEntryPoint(desc.fragment), .targetCount = 1, .targets = &target};
+    const auto targetOf = [&](const ImageFormat format) {
+        return wgpu::ColorTargetState{.format = getWebGpuFormat(format),
+                                      .blend = desc.state.blend == BlendMode::Opaque ? nullptr : &blend,
+                                      .writeMask = desc.state.colorWrite ? wgpu::ColorWriteMask::All : wgpu::ColorWriteMask::None};
+    };
+    std::array<wgpu::ColorTargetState, maxColorTargets> targets{targetOf(desc.colorFormat)};
+    for (std::size_t index = 0; index < desc.moreColorFormats.size(); ++index)
+        targets[index + 1] = targetOf(desc.moreColorFormats[index]);
+    const wgpu::FragmentState fragmentState{
+        .module = fragment->module, .entryPoint = getEntryPoint(desc.fragment), .targetCount = desc.moreColorFormats.size() + 1, .targets = targets.data()};
     const StencilState& stencil = desc.state.stencil;
     const wgpu::StencilFaceState stencilFace{.compare = getCompare(stencil.compare), .passOp = getStencilOp(stencil.pass)};
     const wgpu::DepthStencilState depthState{

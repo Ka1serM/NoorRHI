@@ -272,7 +272,8 @@ std::expected<vk::Pipeline, Error> createComputePipeline(const VulkanDevice& own
     return checkVulkan(owner.device->createComputePipeline(owner.getPipelineCache(true), {{}, stage, layout}), "vkCreateComputePipelines");
 }
 
-std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& owner, const GraphicsPipelineDesc& desc, const vk::PipelineLayout layout) {
+std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& owner, const GraphicsPipelineDesc& desc, const MoreColorFormats& moreColorFormats,
+                                                          const std::uint32_t colorCount, const vk::PipelineLayout layout) {
     std::expected<vk::UniqueShaderModule, Error> vertex = createShaderModule(owner, desc.vertex);
     if (!vertex)
         return std::unexpected(std::move(vertex.error()));
@@ -302,13 +303,16 @@ std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& ow
     depth.stencilTestEnable = stencil.isEnabled();
     depth.front = stencilOps;
     depth.back = stencilOps;
-    const vk::PipelineColorBlendAttachmentState blend = getBlendState(desc.state.blend, desc.state.colorWrite);
-    const vk::PipelineColorBlendStateCreateInfo colorBlend({}, vk::False, vk::LogicOp::eCopy, blend);
+    std::array<vk::PipelineColorBlendAttachmentState, maxColorTargets> blends;
+    blends.fill(getBlendState(desc.state.blend, desc.state.colorWrite));
+    const vk::PipelineColorBlendStateCreateInfo colorBlend({}, vk::False, vk::LogicOp::eCopy, colorCount, blends.data());
     constexpr std::array dynamicStates{vk::DynamicState::eViewport, vk::DynamicState::eScissor, vk::DynamicState::eStencilReference};
     const vk::PipelineDynamicStateCreateInfo dynamic({}, dynamicStates);
-    const vk::Format colorFormat = getVulkanFormat(desc.colorFormat);
+    std::array<vk::Format, maxColorTargets> colorFormats{getVulkanFormat(desc.colorFormat)};
+    for (std::uint32_t index = 1; index < colorCount; ++index)
+        colorFormats[index] = getVulkanFormat(moreColorFormats[index - 1]);
     const vk::Format depthFormat = owner.getFormat(desc.depthFormat);
-    vk::PipelineRenderingCreateInfo rendering({}, colorFormat, hasDepthComponent(depthFormat) ? depthFormat : vk::Format::eUndefined);
+    vk::PipelineRenderingCreateInfo rendering({}, colorCount, colorFormats.data(), hasDepthComponent(depthFormat) ? depthFormat : vk::Format::eUndefined);
     if (getFormatInfo(desc.depthFormat).stencil)
         rendering.stencilAttachmentFormat = depthFormat;
 
@@ -409,7 +413,9 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     if (std::expected<void, Error> laid = setLayouts(owner, *result, *kinds); !laid)
         return std::unexpected(std::move(laid.error()));
     start(owner, *result, background,
-          [desc, layout = result->layout](const VulkanDevice& compiler) { return createGraphicsPipeline(compiler, desc, layout); });
+          [desc, moreColorFormats = result->moreColorFormats, colorCount = result->colorCount, layout = result->layout](const VulkanDevice& compiler) {
+              return createGraphicsPipeline(compiler, desc, moreColorFormats, colorCount, layout);
+          });
     return result;
 }
 

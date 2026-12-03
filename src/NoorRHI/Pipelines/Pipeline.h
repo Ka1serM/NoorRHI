@@ -68,11 +68,15 @@ struct GraphicsState {
     StencilState stencil;
 };
 
+inline constexpr std::uint32_t maxColorTargets = 8;
+
 struct GraphicsPipelineDesc {
     Shader vertex;
     Shader fragment;
     GraphicsState state;
     ImageFormat colorFormat = ImageFormat::Rgba8Unorm;
+    //! The formats of the color targets after the first; every target uses the blend and color write of the state.
+    std::span<const ImageFormat> moreColorFormats;
     ImageFormat depthFormat = ImageFormat::Undefined;
     std::uint32_t samples = 1;
 };

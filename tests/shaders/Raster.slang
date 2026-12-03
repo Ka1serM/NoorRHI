@@ -25,6 +25,20 @@ float4 colorMain(Varyings input) : SV_Target0 {
     return rootArguments<Raster::Arguments>().color;
 }
 
+struct TwoTargets {
+    float4 color : SV_Target0;
+    float4 second : SV_Target1;
+};
+
+[shader("fragment")]
+TwoTargets twoTargetsMain(Varyings input) {
+    const float4 color = rootArguments<Raster::Arguments>().color;
+    TwoTargets targets;
+    targets.color = color;
+    targets.second = color.bgra;
+    return targets;
+}
+
 [shader("fragment")]
 float4 textureMain(Varyings input) : SV_Target0 {
     const Raster::Arguments arguments = rootArguments<Raster::Arguments>();
