@@ -225,7 +225,8 @@ void CompileState::finish(Compilation& pipeline, std::expected<void, Error> resu
 void VulkanDevice::compile(std::function<void()> job) {
     std::lock_guard lock(compileMutex);
     if (compileThreads.empty()) {
-        const std::uint32_t threads = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 8u);
+        //! The driver compiles one pipeline per thread, so a scene with many kernels takes all cores.
+        const std::uint32_t threads = std::max(std::thread::hardware_concurrency(), 1u);
         for (std::uint32_t index = 0; index < threads; ++index)
             compileThreads.emplace_back([this] {
                 std::unique_lock lock(compileMutex);

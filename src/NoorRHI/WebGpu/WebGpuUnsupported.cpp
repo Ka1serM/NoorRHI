@@ -50,6 +50,8 @@ std::expected<void, Error> savePipelineCache(Device&) {
     return {};
 }
 
+void savePipelineCacheInBackground(Device&) {}
+
 std::expected<std::uintptr_t, Error> getCommandBuffer(const CommandList&) {
     return failInterop();
 }

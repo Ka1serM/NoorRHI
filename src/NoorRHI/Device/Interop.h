@@ -56,6 +56,8 @@ private:
 [[nodiscard]] std::expected<DeviceHandles, Error> getDeviceHandles(const Device& device);
 //! Writes the pipeline cache to its file now, so pipelines that a library made through DeviceHandles::pipelineCache outlive a process that does not close the device.
 [[nodiscard]] std::expected<void, Error> savePipelineCache(Device& device);
+//! Saves the pipeline cache on a compile thread after the compiles queued before it, once for all requests that come while one waits.
+void savePipelineCacheInBackground(Device& device);
 [[nodiscard]] std::expected<std::uintptr_t, Error> getCommandBuffer(const CommandList& list);
 [[nodiscard]] std::expected<std::uintptr_t, Error> getImage(const Image& image);
 [[nodiscard]] std::expected<std::uintptr_t, Error> getImageView(const Image& image);

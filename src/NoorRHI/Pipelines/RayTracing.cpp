@@ -48,7 +48,7 @@ std::expected<InstanceRecord, Error> makeInstanceRecord(const Instance& instance
         for (std::size_t column = 0; column < 4; ++column)
             record.transform[row * 4 + column] = instance.transform.values[row][column];
     record.customIndexAndMask = instance.customIndex | std::uint32_t{instance.mask} << 24;
-    record.shaderBindingTableOffsetAndFlags = instance.shaderBindingTableOffset | instanceNoCull << 24;
+    record.shaderBindingTableOffsetAndFlags = instance.shaderBindingTableOffset | std::uint32_t{instance.flags} << 24;
     record.blasAddress = instance.blas->getAddress();
     return record;
 }

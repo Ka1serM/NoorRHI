@@ -86,6 +86,35 @@ std::vector<std::pair<spv::Op, std::vector<std::uint32_t>>> annotationKeys(const
     return keys;
 }
 
+//! Holds the functions of a module apart while it lives, so that adding globals and annotations moves only the instructions before them.
+//! The functions move back once, with body in place of the instructions from bodyBegin to bodyEnd and appended after them.
+template <class Instruction>
+struct DetachedFunctions {
+    std::vector<Instruction>& instructions;
+    std::vector<Instruction> functions;
+    std::size_t first = 0;
+    std::size_t bodyBegin = 0;
+    std::size_t bodyEnd = 0;
+    std::vector<Instruction> body;
+    std::vector<Instruction> appended;
+    DetachedFunctions(std::vector<Instruction>& instructions) : instructions(instructions) {
+        functions.swap(instructions);
+        first = static_cast<std::size_t>(std::ranges::find_if(functions, [](const Instruction& item) { return item.op == spv::Op::OpFunction; }) - functions.begin());
+        bodyBegin = bodyEnd = functions.size();
+        instructions.assign(std::make_move_iterator(functions.begin()), std::make_move_iterator(functions.begin() + static_cast<std::ptrdiff_t>(first)));
+    }
+    DetachedFunctions(const DetachedFunctions&) = delete;
+    DetachedFunctions& operator=(const DetachedFunctions&) = delete;
+    ~DetachedFunctions() {
+        const auto at = [&](const std::size_t index) { return std::make_move_iterator(functions.begin() + static_cast<std::ptrdiff_t>(index)); };
+        instructions.reserve(instructions.size() + functions.size() - first - (bodyEnd - bodyBegin) + body.size() + appended.size());
+        instructions.insert(instructions.end(), at(first), at(bodyBegin));
+        std::ranges::move(body, std::back_inserter(instructions));
+        instructions.insert(instructions.end(), at(bodyEnd), at(functions.size()));
+        std::ranges::move(appended, std::back_inserter(instructions));
+    }
+};
+
 std::string_view withoutSuffix(const std::string_view name) {
     const std::size_t underscore = name.rfind('_');
     if (underscore == std::string_view::npos || underscore + 1 == name.size())
@@ -103,6 +132,7 @@ std::expected<void, Error> SpirvModule::read(const std::span<const std::uint32_t
     generator = words[2];
     bound = words[3];
     instructions.clear();
+    instructions.reserve(words.size() / 3);
     for (std::size_t offset = 5; offset < words.size();) {
         const std::uint32_t count = words[offset] >> 16;
         if (count == 0 || offset + count > words.size())
@@ -115,11 +145,20 @@ std::expected<void, Error> SpirvModule::read(const std::span<const std::uint32_t
 
 std::vector<std::uint32_t> SpirvModule::write() const {
     std::vector<std::uint32_t> words{spv::MagicNumber, version, generator, bound, 0};
-    for (const Instruction& instruction : instructions) {
+    words.reserve(5 + instructionWords(instructions));
+    appendWords(words, instructions);
+    return words;
+}
+
+std::size_t SpirvModule::instructionWords(const std::span<const Instruction> items) {
+    return std::ranges::fold_left(items, std::size_t{0}, [](const std::size_t sum, const Instruction& item) { return sum + 1 + item.operands.size(); });
+}
+
+void SpirvModule::appendWords(std::vector<std::uint32_t>& words, const std::span<const Instruction> items) {
+    for (const Instruction& instruction : items) {
         words.push_back(static_cast<std::uint32_t>(instruction.operands.size() + 1) << 16 | static_cast<std::uint32_t>(instruction.op));
         words.insert(words.end(), instruction.operands.begin(), instruction.operands.end());
     }
-    return words;
 }
 
 std::expected<void, Error> SpirvModule::lowerForWebGpu() {
@@ -371,7 +410,7 @@ std::vector<std::uint32_t> SpirvModule::successors(const Instruction& terminator
         return {terminator.operands[1], terminator.operands[2]};
     if (terminator.op != spv::Op::OpSwitch)
         return {};
-    const std::vector<std::uint32_t> operands = terminator.operands;
+    const std::vector<std::uint32_t> operands(terminator.operands.begin(), terminator.operands.end());
     const std::size_t literal = definition(definition(operands[0])->operands[0])->operands[1] > 32 ? 2 : 1;
     std::vector<std::uint32_t> result{operands[1]};
     for (std::size_t index = 2; index + literal < operands.size(); index += literal + 1)
@@ -651,7 +690,7 @@ std::expected<void, Error> SpirvModule::mergeAliasedBuffers() {
             rewriteFunctions([&](const Instruction& instruction, std::vector<Instruction>& output) {
                 const bool chain = instruction.op == spv::Op::OpAccessChain || instruction.op == spv::Op::OpInBoundsAccessChain;
                 if (chain && instruction.operands[2] == alias) {
-                    std::vector<std::uint32_t> operands = instruction.operands;
+                    std::vector<std::uint32_t> operands(instruction.operands.begin(), instruction.operands.end());
                     operands[0] = wordPointer;
                     operands[2] = target;
                     output.push_back({instruction.op, std::move(operands)});
@@ -717,14 +756,14 @@ SpirvModule::Instruction* SpirvModule::definition(const std::uint32_t id) {
 }
 
 std::uint32_t SpirvModule::decoration(const std::uint32_t id, const spv::Decoration kind) const {
-    for (const Instruction& instruction : instructions)
+    for (const Instruction& instruction : globals())
         if (instruction.op == spv::Op::OpDecorate && instruction.operands[0] == id && instruction.operands[1] == static_cast<std::uint32_t>(kind))
             return instruction.operands.size() > 2 ? instruction.operands[2] : 0;
     return 0;
 }
 
 bool SpirvModule::decorated(const std::uint32_t id, const spv::Decoration kind) const {
-    return std::ranges::any_of(instructions, [&](const Instruction& instruction) {
+    return std::ranges::any_of(globals(), [&](const Instruction& instruction) {
         return instruction.op == spv::Op::OpDecorate && instruction.operands[0] == id && instruction.operands[1] == static_cast<std::uint32_t>(kind);
     });
 }
@@ -814,11 +853,17 @@ bool SpirvModule::referenced(const std::uint32_t id) const {
 }
 
 void SpirvModule::addAnnotation(Instruction instruction) {
-    const auto last = std::ranges::find_if(instructions.rbegin(), instructions.rend(), [](const Instruction& item) { return isAnnotation(item.op); });
-    const auto position = last == instructions.rend()
-                              ? std::ranges::find_if(instructions, [](const Instruction& item) { return resultId(item) != 0 && item.op != spv::Op::OpExtInstImport; })
-                              : last.base();
-    instructions.insert(position, std::move(instruction));
+    const std::span<const Instruction> head = globals();
+    const auto first = std::ranges::find_if(head, [](const Instruction& item) { return isAnnotation(item.op); });
+    const auto position = first == head.end()
+                              ? std::ranges::find_if(head, [](const Instruction& item) { return resultId(item) != 0 && item.op != spv::Op::OpExtInstImport; })
+                              : std::ranges::find_if(first, head.end(), [](const Instruction& item) { return !isAnnotation(item.op); });
+    instructions.insert(instructions.begin() + (position - head.begin()), std::move(instruction));
+}
+
+std::span<const SpirvModule::Instruction> SpirvModule::globals() const {
+    const auto function = std::ranges::find_if(instructions, [](const Instruction& item) { return item.op == spv::Op::OpFunction; });
+    return {instructions.begin(), function};
 }
 
 void SpirvModule::addGlobal(Instruction instruction) {
@@ -831,7 +876,7 @@ void SpirvModule::removeVariable(const std::uint32_t id) {
         if (instruction.op != spv::Op::OpEntryPoint)
             continue;
         const std::size_t interface = 2 + literalStringWords(std::span(instruction.operands).subspan(2));
-        std::erase_if(instruction.operands, [&, index = std::size_t{0}](const std::uint32_t operand) mutable { return index++ >= interface && operand == id; });
+        instruction.operands.eraseIf([&, index = std::size_t{0}](const std::uint32_t operand) mutable { return index++ >= interface && operand == id; });
     }
     removeDefinition(id);
 }
@@ -872,44 +917,106 @@ std::expected<void, Error> SpirvModule::replaceFunction(const std::string_view f
     const std::uint32_t host = function(functionName);
     if (host == 0)
         return fail(ErrorCode::InvalidShader, std::format("The shader has no function {} to replace.", functionName));
+    std::vector<std::uint32_t> parameters;
+    const auto [hostBegin, hostEnd] = functionRange(host);
+    const std::uint32_t hostType = instructions[hostBegin].operands[3];
+    for (std::size_t index = hostBegin + 1; index < hostEnd && instructions[index].op == spv::Op::OpFunctionParameter; ++index)
+        parameters.push_back(instructions[index].operands[1]);
+    Merge merge{donor, {}, {}, {}, {}, functionTypes()};
+    DetachedFunctions<Instruction> detached(instructions);
+    std::expected<Replacement, Error> replacement = mergeReplacement(merge, functionName, host, hostType, parameters);
+    if (!replacement)
+        return std::unexpected(std::move(replacement.error()));
+    const std::span<const Instruction> functions = std::span(detached.functions).subspan(detached.first);
+    const auto begin = std::ranges::find_if(functions, [&](const Instruction& item) { return item.op == spv::Op::OpFunction && item.operands[1] == host; });
+    const auto end = std::ranges::find_if(begin, functions.end(), [](const Instruction& item) { return item.op == spv::Op::OpFunctionEnd; });
+    detached.bodyBegin = detached.first + static_cast<std::size_t>(begin - functions.begin()) + 1 + parameters.size();
+    detached.bodyEnd = detached.first + static_cast<std::size_t>(end - functions.begin());
+    detached.body = std::move(replacement->body);
+    detached.appended = std::move(replacement->copies);
+    return {};
+}
+
+std::expected<std::vector<std::uint32_t>, Error> SpirvModule::spliceFunction(const std::span<const std::uint32_t> code, const std::string_view functionName,
+                                                                            const std::span<const std::uint32_t> words) {
+    if (code.size() < 5 || code[0] != spv::MagicNumber)
+        return fail(ErrorCode::InvalidShader, "The shader is not a SPIR-V module.");
+    std::size_t functions = 5;
+    while (functions < code.size() && static_cast<spv::Op>(code[functions] & 0xffffu) != spv::Op::OpFunction) {
+        const std::uint32_t count = code[functions] >> 16;
+        if (count == 0 || functions + count > code.size())
+            return fail(ErrorCode::InvalidShader, std::format("The SPIR-V instruction at word {} has a bad length.", functions));
+        functions += count;
+    }
+    SpirvModule module;
+    if (std::expected<void, Error> read = module.read(code.first(functions)); !read)
+        return std::unexpected(std::move(read.error()));
+    std::map<std::uint32_t, std::uint32_t> types;
+    for (std::size_t at = functions; at < code.size(); at += code[at] >> 16) {
+        if (code[at] >> 16 == 0 || at + (code[at] >> 16) > code.size())
+            return fail(ErrorCode::InvalidShader, std::format("The SPIR-V instruction at word {} has a bad length.", at));
+        if (static_cast<spv::Op>(code[at] & 0xffffu) == spv::Op::OpFunction)
+            types[code[at + 2]] = code[at + 4];
+    }
+    SpirvModule donor;
+    if (std::expected<void, Error> read = donor.read(words); !read)
+        return std::unexpected(std::move(read.error()));
+    const std::uint32_t host = module.function(functionName, 0, types);
+    if (host == 0)
+        return fail(ErrorCode::InvalidShader, std::format("The shader has no function {} to replace.", functionName));
+    std::size_t bodyBegin = functions;
+    while (!(static_cast<spv::Op>(code[bodyBegin] & 0xffffu) == spv::Op::OpFunction && code[bodyBegin + 2] == host))
+        bodyBegin += code[bodyBegin] >> 16;
+    const std::uint32_t hostType = code[bodyBegin + 4];
+    std::vector<std::uint32_t> parameters;
+    for (bodyBegin += code[bodyBegin] >> 16; bodyBegin < code.size() && static_cast<spv::Op>(code[bodyBegin] & 0xffffu) == spv::Op::OpFunctionParameter;
+         bodyBegin += code[bodyBegin] >> 16)
+        parameters.push_back(code[bodyBegin + 2]);
+    std::size_t bodyEnd = bodyBegin;
+    while (bodyEnd < code.size() && static_cast<spv::Op>(code[bodyEnd] & 0xffffu) != spv::Op::OpFunctionEnd)
+        bodyEnd += code[bodyEnd] >> 16;
+    Merge merge{donor, {}, {}, {}, {}, std::move(types)};
+    std::expected<Replacement, Error> replacement = module.mergeReplacement(merge, functionName, host, hostType, parameters);
+    if (!replacement)
+        return std::unexpected(std::move(replacement.error()));
+    std::vector<std::uint32_t> result = module.write();
+    result.reserve(result.size() + code.size() - functions + instructionWords(replacement->body) + instructionWords(replacement->copies));
+    result.insert(result.end(), code.begin() + static_cast<std::ptrdiff_t>(functions), code.begin() + static_cast<std::ptrdiff_t>(bodyBegin));
+    appendWords(result, replacement->body);
+    result.insert(result.end(), code.begin() + static_cast<std::ptrdiff_t>(bodyEnd), code.end());
+    appendWords(result, replacement->copies);
+    return result;
+}
+
+std::expected<SpirvModule::Replacement, Error> SpirvModule::mergeReplacement(Merge& merge, const std::string_view functionName, const std::uint32_t host,
+                                                                            const std::uint32_t hostType, const std::span<const std::uint32_t> parameters) {
+    SpirvModule& donor = merge.donor;
     const std::uint32_t source = donor.function(functionName);
     if (source == 0)
         return fail(ErrorCode::InvalidShader, std::format("The donor module has no function {}.", functionName));
-    Merge merge{donor, {}, {}, {}, {}};
     merge.ids[source] = host;
     mergeCapabilities(donor);
     const std::expected<std::uint32_t, Error> type = mergeGlobal(merge, donor.definition(source)->operands[3]);
     if (!type)
         return std::unexpected(std::move(type.error()));
-    if (*type != definition(host)->operands[3])
+    if (*type != hostType)
         return fail(ErrorCode::InvalidShader, std::format("The donor function {} has another signature than the host function.", functionName));
-
-    std::vector<std::uint32_t> parameters;
-    const auto [hostBegin, hostEnd] = functionRange(host);
-    for (std::size_t index = hostBegin + 1; index < hostEnd && instructions[index].op == spv::Op::OpFunctionParameter; ++index)
-        parameters.push_back(instructions[index].operands[1]);
+    Replacement replacement;
     std::expected<std::vector<Instruction>, Error> body = mergeBody(merge, source, true, parameters);
     if (!body)
         return std::unexpected(std::move(body.error()));
-    std::vector<Instruction> copies;
+    replacement.body = std::move(*body);
     while (!merge.copies.empty()) {
         const std::uint32_t copy = merge.copies.back();
         merge.copies.pop_back();
         std::expected<std::vector<Instruction>, Error> copied = mergeBody(merge, copy, false, {});
         if (!copied)
             return std::unexpected(std::move(copied.error()));
-        std::ranges::move(*copied, std::back_inserter(copies));
+        std::ranges::move(*copied, std::back_inserter(replacement.copies));
     }
-
-    const auto [begin, end] = functionRange(host);
-    const std::size_t first = begin + 1 + parameters.size();
-    instructions.erase(instructions.begin() + static_cast<std::ptrdiff_t>(first), instructions.begin() + static_cast<std::ptrdiff_t>(end));
-    instructions.insert(instructions.begin() + static_cast<std::ptrdiff_t>(first), std::make_move_iterator(body->begin()),
-                        std::make_move_iterator(body->end()));
-    std::ranges::move(copies, std::back_inserter(instructions));
     for (Instruction& annotation : merge.annotations)
         addAnnotation(std::move(annotation));
-    return {};
+    return replacement;
 }
 
 std::expected<void, Error> SpirvModule::addFunction(const std::string_view functionName, const std::span<const std::uint32_t> words,
@@ -922,7 +1029,8 @@ std::expected<void, Error> SpirvModule::addFunction(const std::string_view funct
     const std::uint32_t source = donor.function(donorName);
     if (source == 0)
         return fail(ErrorCode::InvalidShader, std::format("The donor module has no function {}.", donorName));
-    Merge merge{donor, {}, {}, {}, {}};
+    Merge merge{donor, {}, {}, {}, {}, functionTypes()};
+    DetachedFunctions<Instruction> detached(instructions);
     mergeCapabilities(donor);
     const std::uint32_t fresh = newId();
     merge.ids[source] = fresh;
@@ -936,7 +1044,7 @@ std::expected<void, Error> SpirvModule::addFunction(const std::string_view funct
             return std::unexpected(std::move(copied.error()));
         std::ranges::move(*copied, std::back_inserter(copies));
     }
-    std::ranges::move(copies, std::back_inserter(instructions));
+    detached.appended = std::move(copies);
     for (Instruction& annotation : merge.annotations)
         addAnnotation(std::move(annotation));
     std::vector<std::uint32_t> operands = literalString(functionName);
@@ -988,7 +1096,8 @@ std::expected<void, Error> SpirvModule::writeSwitch(const std::string_view funct
     for (std::size_t item = 0; item < targets.size(); ++item) {
         const std::uint32_t label = newId();
         const std::uint32_t value = newId();
-        branch.operands.insert(branch.operands.end(), {static_cast<std::uint32_t>(item), label});
+        branch.operands.push_back(static_cast<std::uint32_t>(item));
+        branch.operands.push_back(label);
         cases.push_back({spv::Op::OpLabel, {label}});
         cases.push_back({spv::Op::OpFunctionCall, {result, value, targets[item], payload}});
         cases.push_back({spv::Op::OpReturnValue, {value}});
@@ -1169,7 +1278,7 @@ std::expected<std::uint32_t, Error> SpirvModule::mergeFunction(Merge& merge, con
     if (!type)
         return type;
     const std::string_view calleeName = merge.donor.name(id);
-    if (const std::uint32_t linked = calleeName.empty() ? 0 : function(calleeName, *type)) {
+    if (const std::uint32_t linked = calleeName.empty() ? 0 : function(calleeName, *type, merge.functionTypes)) {
         merge.ids[id] = linked;
         return linked;
     }
@@ -1242,7 +1351,7 @@ std::vector<std::size_t> SpirvModule::idPositions(const Instruction& instruction
     bool hasResult = false;
     bool hasType = false;
     spv::HasResultAndType(instruction.op, &hasResult, &hasType);
-    const std::vector<std::uint32_t>& operands = instruction.operands;
+    const Operands& operands = instruction.operands;
     const std::size_t size = operands.size();
     const std::size_t start = (hasType ? 1 : 0) + (hasResult ? 1 : 0);
     std::vector<std::size_t> positions;
@@ -1429,26 +1538,26 @@ std::vector<std::size_t> SpirvModule::idPositions(const Instruction& instruction
 
 std::vector<SpirvModule::Instruction> SpirvModule::decorations(const std::uint32_t id) const {
     std::vector<Instruction> result;
-    for (const Instruction& instruction : instructions)
+    for (const Instruction& instruction : globals())
         if (isAnnotation(instruction.op) && instruction.operands[0] == id)
             result.push_back(instruction);
     return result;
 }
 
 std::string_view SpirvModule::name(const std::uint32_t id) const {
-    for (const Instruction& instruction : instructions)
+    for (const Instruction& instruction : globals())
         if (instruction.op == spv::Op::OpName && instruction.operands[0] == id)
             return reinterpret_cast<const char*>(instruction.operands.data() + 1);
     return {};
 }
 
 std::uint32_t SpirvModule::function(const std::string_view wanted, const std::uint32_t type) {
-    std::map<std::uint32_t, std::uint32_t> types;
-    for (const Instruction& instruction : instructions)
-        if (instruction.op == spv::Op::OpFunction)
-            types[instruction.operands[1]] = instruction.operands[3];
+    return function(wanted, type, functionTypes());
+}
+
+std::uint32_t SpirvModule::function(const std::string_view wanted, const std::uint32_t type, const std::map<std::uint32_t, std::uint32_t>& types) const {
     const std::string_view base = withoutSuffix(wanted);
-    for (const Instruction& instruction : instructions) {
+    for (const Instruction& instruction : globals()) {
         if (instruction.op != spv::Op::OpName || withoutSuffix(reinterpret_cast<const char*>(instruction.operands.data() + 1)) != base)
             continue;
         const auto found = types.find(instruction.operands[0]);
@@ -1456,6 +1565,14 @@ std::uint32_t SpirvModule::function(const std::string_view wanted, const std::ui
             return instruction.operands[0];
     }
     return 0;
+}
+
+std::map<std::uint32_t, std::uint32_t> SpirvModule::functionTypes() const {
+    std::map<std::uint32_t, std::uint32_t> types;
+    for (const Instruction& instruction : instructions)
+        if (instruction.op == spv::Op::OpFunction)
+            types[instruction.operands[1]] = instruction.operands[3];
+    return types;
 }
 
 std::pair<std::size_t, std::size_t> SpirvModule::functionRange(const std::uint32_t id) const {

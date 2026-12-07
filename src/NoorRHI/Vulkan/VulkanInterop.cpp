@@ -102,6 +102,18 @@ std::expected<void, Error> savePipelineCache(Device& device) {
     return owner.pipelineCache->save();
 }
 
+void savePipelineCacheInBackground(Device& device) {
+    if (!device)
+        return;
+    auto& owner = static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
+    if (!owner.pipelineCache || owner.savePending.exchange(true))
+        return;
+    owner.compile([&owner] {
+        owner.savePending = false;
+        static_cast<void>(owner.pipelineCache->save());
+    });
+}
+
 std::expected<std::uintptr_t, Error> getCommandBuffer(const CommandList& list) {
     auto* vulkanList = static_cast<Backend::VulkanCommandList*>(Backend::Access::get(list));
     if (!vulkanList || vulkanList->closed)

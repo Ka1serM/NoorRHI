@@ -272,8 +272,13 @@ std::expected<void, Error> PipelineCache::open(const vk::Device owner, const std
     std::filesystem::create_directories(directory, error);
     if (error)
         return fail(ErrorCode::InvalidArgument, "cannot create the pipeline cache folder " + directory.string() + ": " + error.message());
-    std::ifstream file(path, std::ios::binary);
-    const std::vector<char> data{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    //! The driver adds every new pipeline to the file, so it starts again empty past this size, which keeps the reads and writes short.
+    constexpr std::size_t maxBytes = std::size_t{256} << 20;
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    const std::size_t bytes = file ? static_cast<std::size_t>(file.tellg()) : 0;
+    std::vector<char> data(bytes <= maxBytes ? bytes : 0);
+    if (!file.seekg(0).read(data.data(), static_cast<std::streamsize>(data.size())))
+        data.clear();
     std::expected<vk::UniquePipelineCache, Error> created =
         checkVulkan(device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo({}, data.size(), data.data())), "vkCreatePipelineCache");
     if (!created)
@@ -611,6 +616,17 @@ std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config
                           {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
                            VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME});
     }
+    vk::PhysicalDeviceFaultFeaturesEXT faultFeatures;
+    if (hasExtension(*available, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFaultFeaturesEXT> fault;
+        physicalDevice.getFeatures2(&fault.get<vk::PhysicalDeviceFeatures2>());
+        reportsFaults = fault.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault;
+    }
+    if (reportsFaults) {
+        faultFeatures.deviceFault = vk::True;
+        append(faultFeatures);
+        extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    }
     vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latestReadyFeatures;
     const char* latestReadyExtension =
         hasExtension(*available, VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME)   ? VK_KHR_PRESENT_MODE_FIFO_LATEST_READY_EXTENSION_NAME
@@ -889,7 +905,7 @@ std::expected<Token, Error> VulkanDevice::submit(VulkanCommandList& list, const 
     openLists.erase(list.id);
     if (submitted != vk::Result::eSuccess) {
         recycle(queue, {0, std::move(list.pool), std::move(list.chunks)});
-        return failVulkan(submitted, "vkQueueSubmit2");
+        return failVulkan(submitted, submitted == vk::Result::eErrorDeviceLost ? "vkQueueSubmit2" + describeFault() : "vkQueueSubmit2");
     }
     queue.submitted = value;
     queue.inFlight.push_back({value, std::move(list.pool), std::move(list.chunks)});
@@ -980,13 +996,45 @@ void VulkanDevice::reap() {
     mutex.lock();
 }
 
+std::string VulkanDevice::describeFault() {
+    if (!reportsFaults)
+        return {};
+    vk::DeviceFaultCountsEXT counts;
+    if (device->getFaultInfoEXT(&counts, nullptr) != vk::Result::eSuccess)
+        return {};
+    std::vector<vk::DeviceFaultAddressInfoEXT> addresses(counts.addressInfoCount);
+    std::vector<vk::DeviceFaultVendorInfoEXT> vendors(counts.vendorInfoCount);
+    vk::DeviceFaultInfoEXT info;
+    info.pAddressInfos = addresses.data();
+    info.pVendorInfos = vendors.data();
+    counts.vendorBinarySize = 0;
+    const vk::Result result = device->getFaultInfoEXT(&counts, &info);
+    if (result != vk::Result::eSuccess && result != vk::Result::eIncomplete)
+        return {};
+    if (info.description[0] == '\0' && counts.addressInfoCount == 0 && counts.vendorInfoCount == 0)
+        return {};
+    std::string text = std::string(" (") + info.description.data();
+    for (std::uint32_t index = 0; index < counts.addressInfoCount; ++index) {
+        const vk::DeviceFaultAddressInfoEXT& address = addresses[index];
+        const vk::DeviceSize mask = ~(address.addressPrecision - 1);
+        text += std::format("; {} at 0x{:x}", vk::to_string(address.addressType), address.reportedAddress & mask);
+        if (const std::optional<BufferRange> range = findBuffer(address.reportedAddress & mask))
+            text += std::format(" in a buffer block at offset {}", range->offset);
+        else
+            text += " outside every buffer";
+    }
+    for (std::uint32_t index = 0; index < counts.vendorInfoCount; ++index)
+        text += std::format("; {} code 0x{:x} data 0x{:x}", vendors[index].description.data(), vendors[index].vendorFaultCode, vendors[index].vendorFaultData);
+    return text + ")";
+}
+
 std::expected<void, Error> VulkanDevice::wait(const Token token) {
     if (!token)
         return {};
     const vk::Semaphore timeline = *getQueue(token.queue).timeline;
     const vk::Result waited = device->waitSemaphores(vk::SemaphoreWaitInfo({}, timeline, token.value), std::numeric_limits<std::uint64_t>::max());
     if (waited != vk::Result::eSuccess)
-        return failVulkan(waited, "vkWaitSemaphores");
+        return failVulkan(waited, waited == vk::Result::eErrorDeviceLost ? "vkWaitSemaphores" + describeFault() : "vkWaitSemaphores");
     std::lock_guard lock(mutex);
     reap();
     return {};

@@ -42,6 +42,8 @@ static_assert(sizeof(InstanceRecord) == 64);
 //! Flags in the top byte of InstanceRecord::shaderBindingTableOffsetAndFlags.
 inline constexpr std::uint32_t instanceNoCull = 0x1u;
 inline constexpr std::uint32_t instanceCounterClockwise = 0x2u;
+//! The instance skips the hit filter of a query, as opaque geometry.
+inline constexpr std::uint32_t instanceForceOpaque = 0x4u;
 
 class AccelerationStructure;
 
@@ -51,6 +53,8 @@ struct Instance {
     std::uint32_t customIndex = 0;
     std::uint32_t shaderBindingTableOffset = 0;
     std::uint8_t mask = 0xff;
+    //! The instance flags above; a query that culls back faces culls them only on instances without instanceNoCull.
+    std::uint8_t flags = instanceNoCull;
 };
 
 class AccelerationStructure {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -209,6 +210,8 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
                                                         const vk::DescriptorImageInfo& image);
     void releaseSlot(SlotAllocator& slots, std::uint32_t slot);
     std::optional<BufferRange> findBuffer(vk::DeviceAddress address);
+    //! The fault that lost the device, as VK_EXT_device_fault reports it, or empty.
+    std::string describeFault();
     vk::PipelineCache getPipelineCache(bool use) const { return use && pipelineCache ? pipelineCache->getHandle() : vk::PipelineCache{}; }
     QueueState& getQueue(const Queue queue) { return queues[static_cast<std::size_t>(queue)]; }
     void compile(std::function<void()> job);
@@ -229,6 +232,7 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     bool exportsMemory = false;
     bool exportsSemaphores = false;
     bool fifoLatestReady = false;
+    bool reportsFaults = false;
     bool allowHardwareRayTracing = true;
     bool allowCooperativeMatrices = true;
     bool subgroupExtendedTypes = false;
@@ -265,6 +269,7 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     std::deque<std::function<void()>> compileJobs;
     std::vector<std::thread> compileThreads;
     bool stopCompiling = false;
+    std::atomic<bool> savePending = false;
 
 private:
     std::expected<void, Error> createInstance(const DeviceConfig& config);
