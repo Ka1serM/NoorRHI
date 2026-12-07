@@ -22,10 +22,12 @@ void RangeAllocator::erase(const std::map<std::uint64_t, std::uint64_t>::iterato
     byOffset.erase(range);
 }
 
-std::optional<std::uint64_t> RangeAllocator::allocate(const std::uint64_t length, const std::uint64_t alignment) {
+std::optional<std::uint64_t> RangeAllocator::allocate(const std::uint64_t length, const std::uint64_t alignment, const std::uint64_t page) {
     for (auto candidate = bySize.lower_bound(length); candidate != bySize.end(); ++candidate) {
         const auto [freeLength, freeOffset] = *candidate;
-        const std::uint64_t aligned = (freeOffset + alignment - 1) / alignment * alignment;
+        std::uint64_t aligned = (freeOffset + alignment - 1) / alignment * alignment;
+        if (page != 0 && aligned % page != 0 && (length > page || aligned / page != (aligned + length - 1) / page))
+            aligned = (aligned / page + 1) * page;
         if (aligned + length > freeOffset + freeLength)
             continue;
         erase(byOffset.find(freeOffset));

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <cctype>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -102,12 +103,22 @@ constexpr wgpu::BufferUsage heapUsage =
 constexpr std::array<const char*, 2> heapLabels{"NoorRHI heap", "NoorRHI atomics"};
 constexpr wgpu::BufferUsage argumentUsage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
 constexpr std::uint64_t argumentBufferBytes = 64 * 1024;
+#if defined(__EMSCRIPTEN__)
+//! Firefox fails a buffer or texture of more than about 150 MB, so a page of 32 MiB stays below it.
+constexpr std::uint32_t pagedHeapShift = 25;
+constexpr std::uint32_t maxHeapPages = 32;
+//! The atomics, the arguments and the buffers of the bind groups of an app keep this many storage buffers of a stage.
+constexpr std::uint32_t otherStorageBuffers = 8;
+//! A browser that fails one buffer of this size gets a paged heap.
+constexpr std::uint64_t largeBufferBytes = 256ull << 20;
+#endif
 //! Timestamps only measure, so a device takes them whenever the adapter has them.
 constexpr std::array optionalFeatures{wgpu::FeatureName::Float32Filterable,
                                       wgpu::FeatureName::TextureCompressionBC,
                                       wgpu::FeatureName::TextureComponentSwizzle,
                                       wgpu::FeatureName::TextureFormatsTier1,
                                       wgpu::FeatureName::TextureFormatsTier2,
+                                      wgpu::FeatureName::RG11B10UfloatRenderable,
                                       wgpu::FeatureName::Depth32FloatStencil8,
                                       wgpu::FeatureName::Subgroups,
                                       wgpu::FeatureName::ShaderF16};
@@ -163,7 +174,7 @@ constexpr std::string_view mipSource = R"(
 )";
 
 constexpr std::string_view patchSource = R"(
-@group(0) @binding(0) var<storage, read_write> heap : array<u32>;
+@binding(0) @group(0) var<storage, read_write> heap : array<u32>;
 @group(1) @binding(0) var<storage, read> bytePatch : vec4u;
 
 @compute @workgroup_size(1) fn main() {
@@ -172,7 +183,7 @@ constexpr std::string_view patchSource = R"(
 )";
 
 constexpr std::string_view countSource = R"(
-@group(0) @binding(0) var<storage, read> heap : array<u32>;
+@binding(0) @group(0) var<storage, read> heap : array<u32>;
 @group(0) @binding(1) var<storage, read> atomics : array<u32>;
 @group(0) @binding(2) var<storage, read_write> scratch : array<u32>;
 @group(1) @binding(0) var<storage, read> job : vec4u;
@@ -348,8 +359,9 @@ bool WebGpuDevice::isRenderable(const ImageFormat format) const {
     case ImageFormat::R16Unorm:
     case ImageFormat::Rg16Unorm:
     case ImageFormat::Rgba16Unorm:
-    case ImageFormat::B10g11r11Float:
         return formatsTier1;
+    case ImageFormat::B10g11r11Float:
+        return formatsTier1 || rg11b10Renderable;
     default:
         return false;
     }
@@ -414,6 +426,7 @@ void recordDeviceLoss(WebGpuDevice& owner, const wgpu::DeviceLostReason reason, 
 #if defined(__EMSCRIPTEN__)
 struct WebGpuGrant {
     DeviceNeeds needs;
+    bool pagedHeap = false;
     wgpu::Instance instance;
     wgpu::Adapter adapter;
     wgpu::Device device;
@@ -544,6 +557,7 @@ std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config
     features.blockCompression = device.HasFeature(wgpu::FeatureName::TextureCompressionBC);
     componentSwizzle = device.HasFeature(wgpu::FeatureName::TextureComponentSwizzle);
     formatsTier1 = device.HasFeature(wgpu::FeatureName::TextureFormatsTier1);
+    rg11b10Renderable = device.HasFeature(wgpu::FeatureName::RG11B10UfloatRenderable);
     depthStencil = device.HasFeature(wgpu::FeatureName::Depth32FloatStencil8);
     multiDrawIndirect = device.HasFeature(wgpu::FeatureName::MultiDrawIndirect);
     features.subgroups = device.HasFeature(wgpu::FeatureName::Subgroups);
@@ -567,19 +581,31 @@ std::expected<void, Error> WebGpuDevice::createDevice(const DeviceConfig& config
         return fail(ErrorCode::Unsupported, "the WebGPU device has no indirect-first-instance");
     heapLimit =
         std::min({limits.maxStorageBufferBindingSize, limits.maxBufferSize, std::uint64_t{std::numeric_limits<std::uint32_t>::max()}}) & ~std::uint64_t{3};
+#if defined(__EMSCRIPTEN__)
+    if (!getGrant().pagedHeap)
+        return {};
+    if (limits.maxStorageBuffersPerShaderStage <= otherStorageBuffers + 1)
+        return fail(ErrorCode::Unsupported, "the WebGPU device fails large buffers and has too few storage buffers per stage for a paged heap");
+    pageShift = pagedHeapShift;
+    maxPages = std::min(maxHeapPages, limits.maxStorageBuffersPerShaderStage - otherStorageBuffers);
+    heapLimit = std::uint64_t{maxPages} << pageShift;
+#endif
     return {};
 }
 
 std::expected<void, Error> WebGpuDevice::createLayouts() {
     std::vector<wgpu::BindGroupLayoutEntry> plainComputeEntries{makeBufferEntry(heapBinding, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage),
                                                                 makeBufferEntry(atomicBinding, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage)};
+    for (std::uint32_t page = 1; page < maxPages; ++page)
+        plainComputeEntries.push_back(makeBufferEntry(getPageBinding(page, true), wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage));
     for (std::uint32_t index = 0; storageImages && index < storagePoolBindings.count; ++index)
         plainComputeEntries.push_back(makeStorageEntry(storagePoolBindings.first + index, storageFormats[index]));
     std::vector<wgpu::BindGroupLayoutEntry> computeEntries = plainComputeEntries;
     appendSharedEntries(computeEntries, sampledRanges, wgpu::ShaderStage::Compute);
-    const std::vector<wgpu::BindGroupLayoutEntry> plainRenderEntries{
-        makeBufferEntry(heapReadBinding, renderStages, wgpu::BufferBindingType::ReadOnlyStorage),
-        makeBufferEntry(atomicBinding, wgpu::ShaderStage::Fragment, wgpu::BufferBindingType::Storage)};
+    std::vector<wgpu::BindGroupLayoutEntry> plainRenderEntries{makeBufferEntry(heapReadBinding, renderStages, wgpu::BufferBindingType::ReadOnlyStorage),
+                                                               makeBufferEntry(atomicBinding, wgpu::ShaderStage::Fragment, wgpu::BufferBindingType::Storage)};
+    for (std::uint32_t page = 1; page < maxPages; ++page)
+        plainRenderEntries.push_back(makeBufferEntry(getPageBinding(page, false), renderStages, wgpu::BufferBindingType::ReadOnlyStorage));
     std::vector<wgpu::BindGroupLayoutEntry> renderEntries = plainRenderEntries;
     appendSharedEntries(renderEntries, sampledRanges, renderStages);
     wgpu::BindGroupLayoutEntry argumentEntry =
@@ -624,19 +650,27 @@ std::expected<void, Error> WebGpuDevice::createLayouts() {
     const wgpu::PipelineLayoutDescriptor mipLayoutDescriptor{.bindGroupLayoutCount = 1, .bindGroupLayouts = &mipGroupLayout};
     mipLayout = device.CreatePipelineLayout(&mipLayoutDescriptor);
     mipModule = createWgslModule(device, mipSource);
+    std::expected<std::string, Error> patchText = pageHeap(std::string(patchSource), std::array{heapBinding});
+    if (!patchText)
+        return std::unexpected(std::move(patchText.error()));
     wgpu::ComputePipelineDescriptor patchDescriptor{.layout = computeLayout};
-    patchDescriptor.compute.module = createWgslModule(device, patchSource);
+    patchDescriptor.compute.module = createWgslModule(device, *patchText);
     patchDescriptor.compute.entryPoint = "main";
     patchPipeline = device.CreateComputePipeline(&patchDescriptor);
-    const std::array countEntries{makeBufferEntry(0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::ReadOnlyStorage),
-                                  makeBufferEntry(1, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::ReadOnlyStorage),
-                                  makeBufferEntry(2, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage)};
+    std::vector countEntries{makeBufferEntry(0, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::ReadOnlyStorage),
+                             makeBufferEntry(1, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::ReadOnlyStorage),
+                             makeBufferEntry(2, wgpu::ShaderStage::Compute, wgpu::BufferBindingType::Storage)};
+    for (std::uint32_t page = 1; page < maxPages; ++page)
+        countEntries.push_back(makeBufferEntry(getPageBinding(page, false), wgpu::ShaderStage::Compute, wgpu::BufferBindingType::ReadOnlyStorage));
+    std::expected<std::string, Error> countText = pageHeap(std::string(countSource), std::array{std::uint32_t{0}});
+    if (!countText)
+        return std::unexpected(std::move(countText.error()));
     const wgpu::BindGroupLayoutDescriptor countDescriptor{.entryCount = countEntries.size(), .entries = countEntries.data()};
     countGroupLayout = device.CreateBindGroupLayout(&countDescriptor);
     const std::array countGroups{countGroupLayout, argumentGroupLayout};
     const wgpu::PipelineLayoutDescriptor countLayoutDescriptor{.bindGroupLayoutCount = countGroups.size(), .bindGroupLayouts = countGroups.data()};
     wgpu::ComputePipelineDescriptor countPipelineDescriptor{.layout = device.CreatePipelineLayout(&countLayoutDescriptor)};
-    countPipelineDescriptor.compute.module = createWgslModule(device, countSource);
+    countPipelineDescriptor.compute.module = createWgslModule(device, *countText);
     countPipelineDescriptor.compute.entryPoint = "main";
     countPipeline = device.CreateComputePipeline(&countPipelineDescriptor);
     const wgpu::SamplerDescriptor samplerDescriptor{.magFilter = wgpu::FilterMode::Linear, .minFilter = wgpu::FilterMode::Linear};
@@ -665,10 +699,19 @@ std::expected<void, Error> WebGpuDevice::createEmptyResources() {
         storagePools[index].format = storageFormats[index];
 
     for (std::size_t memory = 0; memory < heaps.size(); ++memory) {
-        const std::uint64_t heapBytes = std::min(initialHeapBytes[memory], heapLimit);
+        const std::uint64_t heapBytes = memory == 0 && isPaged() ? getPageBytes() : std::min(initialHeapBytes[memory], heapLimit);
         const wgpu::BufferDescriptor heapDescriptor{.label = heapLabels[memory], .usage = heapUsage, .size = heapBytes};
-        heaps[memory].buffer = device.CreateBuffer(&heapDescriptor);
+        heaps[memory].pages = {device.CreateBuffer(&heapDescriptor)};
         heaps[memory].ranges = RangeAllocator(heapBytes);
+    }
+    for (std::uint32_t page = 1; page < maxPages; ++page) {
+        const wgpu::BufferDescriptor descriptor{.usage = wgpu::BufferUsage::Storage, .size = 256};
+        missingPages.push_back(device.CreateBuffer(&descriptor));
+    }
+    if (isPaged()) {
+        const wgpu::BufferDescriptor descriptor{.usage = wgpu::BufferUsage::CopySrc | wgpu::BufferUsage::CopyDst,
+                                                .size = alignUp(std::uint64_t{limits.maxTextureDimension2D} * 16, 256)};
+        rowScratch = device.CreateBuffer(&descriptor);
     }
     if (std::expected<void, Error> created = popErrorScope("the WebGPU heap"); !created)
         return created;
@@ -692,7 +735,9 @@ void WebGpuDevice::reserve(wgpu::Buffer& buffer, const std::uint64_t size, const
 
 std::expected<void, Error> WebGpuDevice::growHeap(const BufferMemory memory, const std::uint64_t required) {
     if (required > heapLimit)
-        return fail(ErrorCode::OutOfMemory, "the WebGPU heap is full; one storage binding of this device holds " + std::to_string(heapLimit) + " bytes");
+        return fail(ErrorCode::OutOfMemory, "the WebGPU heap is full; this device holds " + std::to_string(heapLimit) + " bytes in it");
+    if (memory == BufferMemory::Plain && isPaged())
+        return resizePages(alignUp(required, getPageBytes()) >> pageShift);
     //! The copy keeps the old and the new heap alive together, so the heap grows by a quarter more than it needs, not to double its size.
     return resizeHeap(memory, std::min(alignUp(required + required / 4, 256), heapLimit));
 }
@@ -703,14 +748,14 @@ std::expected<void, Error> WebGpuDevice::resizeHeap(const BufferMemory memory, c
     const wgpu::BufferDescriptor descriptor{.label = heapLabels[static_cast<std::size_t>(memory)], .usage = heapUsage, .size = target};
     wgpu::Buffer grown = device.CreateBuffer(&descriptor);
     const wgpu::CommandEncoder encoder = device.CreateCommandEncoder();
-    encoder.CopyBufferToBuffer(heap.buffer, 0, grown, 0, std::min(heap.ranges.getSize(), target));
+    encoder.CopyBufferToBuffer(heap.pages[0], 0, grown, 0, std::min(heap.ranges.getSize(), target));
     const wgpu::CommandBuffer commands = encoder.Finish();
     queue.Submit(1, &commands);
     if (std::expected<void, Error> grew = popErrorScope("the WebGPU heap"); !grew)
         return grew;
     //! The browser frees a released buffer only at garbage collection. Lists bind the heap when they are submitted, so the old one serves only submitted work.
-    heap.buffer.Destroy();
-    heap.buffer = std::move(grown);
+    heap.pages[0].Destroy();
+    heap.pages[0] = std::move(grown);
     if (target > heap.ranges.getSize())
         heap.ranges.grow(target);
     else
@@ -719,15 +764,37 @@ std::expected<void, Error> WebGpuDevice::resizeHeap(const BufferMemory memory, c
     return {};
 }
 
+std::expected<void, Error> WebGpuDevice::resizePages(const std::size_t count) {
+    GpuHeap& heap = heaps[0];
+    pushErrorScope();
+    for (std::size_t page = heap.pages.size(); page < count; ++page) {
+        const wgpu::BufferDescriptor descriptor{.label = heapLabels[0], .usage = heapUsage, .size = getPageBytes()};
+        heap.pages.push_back(device.CreateBuffer(&descriptor));
+    }
+    if (std::expected<void, Error> grew = popErrorScope("the WebGPU heap"); !grew)
+        return grew;
+    for (std::size_t page = count; page < heap.pages.size(); ++page)
+        heap.pages[page].Destroy();
+    heap.pages.resize(count);
+    const std::uint64_t size = std::uint64_t{count} << pageShift;
+    if (size > heap.ranges.getSize())
+        heap.ranges.grow(size);
+    else
+        heap.ranges.shrink(size);
+    ++version;
+    return {};
+}
+
 std::expected<std::uint64_t, Error> WebGpuDevice::allocate(const BufferMemory memory, const std::uint64_t size, const std::uint64_t alignment) {
     std::lock_guard lock(mutex);
     RangeAllocator& ranges = heaps[static_cast<std::size_t>(memory)].ranges;
     const std::uint64_t base = std::uint64_t{static_cast<std::uint8_t>(memory)} << 32;
-    if (std::optional<std::uint64_t> offset = ranges.allocate(size, alignment))
+    const std::uint64_t page = memory == BufferMemory::Plain && isPaged() ? getPageBytes() : 0;
+    if (std::optional<std::uint64_t> offset = ranges.allocate(size, alignment, page))
         return base | *offset;
     if (std::expected<void, Error> grown = growHeap(memory, ranges.getSize() + size + alignment); !grown)
         return std::unexpected(std::move(grown.error()));
-    if (std::optional<std::uint64_t> offset = ranges.allocate(size, alignment))
+    if (std::optional<std::uint64_t> offset = ranges.allocate(size, alignment, page))
         return base | *offset;
     return fail(ErrorCode::OutOfMemory, "the WebGPU heap has no free range for the allocation");
 }
@@ -742,7 +809,14 @@ void WebGpuDevice::release(const std::uint64_t address, const std::uint64_t size
 std::expected<void, Error> WebGpuDevice::trim() {
     if (!std::exchange(trimPending, false))
         return {};
-    for (std::size_t memory = 0; memory < heaps.size(); ++memory) {
+    if (isPaged()) {
+        const std::uint64_t used = heaps[0].ranges.getUsedEnd();
+        const std::size_t pages = std::max<std::size_t>(alignUp(used + used / 4, getPageBytes()) >> pageShift, 1);
+        if (pages < heaps[0].pages.size())
+            if (std::expected<void, Error> shrunk = resizePages(pages); !shrunk)
+                return shrunk;
+    }
+    for (std::size_t memory = isPaged() ? 1 : 0; memory < heaps.size(); ++memory) {
         const std::uint64_t used = heaps[memory].ranges.getUsedEnd();
         if (used * 2 > heaps[memory].ranges.getSize())
             continue;
@@ -813,15 +887,22 @@ void WebGpuDevice::updateBindGroups() {
         }
     shared.push_back({.binding = samplerBinding, .sampler = sampler});
 
-    std::vector<wgpu::BindGroupEntry> plainComputeEntries{{.binding = heapBinding, .buffer = heaps[0].buffer},
-                                                          {.binding = atomicBinding, .buffer = heaps[1].buffer}};
+    const auto pageOf = [&](const std::uint32_t page) -> const wgpu::Buffer& {
+        return page < heaps[0].pages.size() ? heaps[0].pages[page] : missingPages[page - 1];
+    };
+    std::vector<wgpu::BindGroupEntry> plainComputeEntries{{.binding = heapBinding, .buffer = heaps[0].pages[0]},
+                                                          {.binding = atomicBinding, .buffer = heaps[1].pages[0]}};
+    for (std::uint32_t page = 1; page < maxPages; ++page)
+        plainComputeEntries.push_back({.binding = getPageBinding(page, true), .buffer = pageOf(page)});
     for (std::uint32_t index = 0; storageImages && index < storagePoolBindings.count; ++index)
         plainComputeEntries.push_back(
             {.binding = storagePoolBindings.first + index, .textureView = storagePools[index].view ? storagePools[index].view : emptyStorage[index]});
     std::vector<wgpu::BindGroupEntry> computeEntries = plainComputeEntries;
     computeEntries.insert(computeEntries.end(), shared.begin(), shared.end());
-    const std::vector<wgpu::BindGroupEntry> plainRenderEntries{{.binding = heapReadBinding, .buffer = heaps[0].buffer},
-                                                               {.binding = atomicBinding, .buffer = heaps[1].buffer}};
+    std::vector<wgpu::BindGroupEntry> plainRenderEntries{{.binding = heapReadBinding, .buffer = heaps[0].pages[0]},
+                                                         {.binding = atomicBinding, .buffer = heaps[1].pages[0]}};
+    for (std::uint32_t page = 1; page < maxPages; ++page)
+        plainRenderEntries.push_back({.binding = getPageBinding(page, false), .buffer = pageOf(page)});
     std::vector<wgpu::BindGroupEntry> renderEntries = plainRenderEntries;
     renderEntries.insert(renderEntries.end(), shared.begin(), shared.end());
 
@@ -839,6 +920,118 @@ void WebGpuDevice::updateBindGroups() {
     const wgpu::BindGroupDescriptor argumentDescriptor{.layout = argumentGroupLayout, .entryCount = 1, .entries = &argumentEntry};
     argumentGroup = device.CreateBindGroup(&argumentDescriptor);
     groupVersion = version;
+}
+
+void WebGpuDevice::forEachPage(const std::uint64_t address, const std::uint64_t size,
+                               const std::function<void(const wgpu::Buffer&, std::uint64_t, std::uint64_t, std::uint64_t)>& visit) const {
+    for (std::uint64_t part = 0; part < size;) {
+        const std::uint64_t offset = getBufferOffset(address + part);
+        const std::uint64_t bytes = std::min(size - part, (address >> 32) != 0 ? size : getPageBytes() - offset);
+        visit(getBuffer(address + part), offset, part, bytes);
+        part += bytes;
+    }
+}
+
+std::uint32_t WebGpuDevice::getPageBinding(const std::uint32_t page, const bool writable) const {
+    if (page == 0)
+        return writable ? heapBinding : heapReadBinding;
+    return bindingCount + page - 1 + (writable ? 0 : maxPages - 1);
+}
+
+namespace {
+
+bool isWordCharacter(const char character) {
+    return std::isalnum(static_cast<unsigned char>(character)) || character == '_';
+}
+
+std::size_t skipSpaces(const std::string_view text, std::size_t position) {
+    while (position < text.size() && std::isspace(static_cast<unsigned char>(text[position])))
+        ++position;
+    return position;
+}
+
+std::size_t findClosingBracket(const std::string_view text, const std::size_t open) {
+    std::size_t depth = 0;
+    for (std::size_t position = open; position < text.size(); ++position) {
+        depth += text[position] == '[' ? 1 : 0;
+        if (text[position] == ']' && --depth == 0)
+            return position;
+    }
+    return std::string_view::npos;
+}
+
+std::string writePageSwitch(const std::string_view name, const std::uint32_t pages, const std::uint32_t wordShift, const std::string_view pageName,
+                            const bool store) {
+    std::string code = store ? std::format("fn {}_set(word : u32, value : u32) {{\n", name) : std::format("fn {}_word(word : u32) -> u32 {{\n", name);
+    code += std::format("    let offset = word & {}u;\n    switch (word >> {}u) {{\n", (1u << wordShift) - 1, wordShift);
+    for (std::uint32_t page = 1; page < pages; ++page)
+        code += store ? std::format("    case {}u: {{ {}_{}[offset] = value; }}\n", page, pageName, page)
+                      : std::format("    case {}u: {{ return {}_{}[offset]; }}\n", page, pageName, page);
+    code += store ? std::format("    default: {{ {}[offset] = value; }}\n", name) : std::format("    default: {{ return {}[offset]; }}\n", name);
+    return code + "    }\n}\n";
+}
+
+}
+
+std::expected<std::string, Error> WebGpuDevice::pageHeap(std::string text, const std::span<const std::uint32_t> bindings) const {
+    if (!isPaged())
+        return text;
+    for (const std::uint32_t binding : bindings) {
+        const std::string prefix = std::format("@binding({}) @group(0) var<storage, ", binding);
+        const std::size_t declaration = text.find(prefix);
+        if (declaration == std::string::npos)
+            continue;
+        const std::size_t nameStart = skipSpaces(text, text.find('>', declaration) + 1);
+        std::size_t nameEnd = nameStart;
+        while (nameEnd < text.size() && isWordCharacter(text[nameEnd]))
+            ++nameEnd;
+        const std::string name = text.substr(nameStart, nameEnd - nameStart);
+        const bool writable = text.compare(declaration + prefix.size(), 10, "read_write") == 0;
+        if (!text.substr(nameEnd, text.find('\n', nameEnd) - nameEnd).contains("array<u32>"))
+            return fail(ErrorCode::InvalidShader, "the paged WebGPU heap needs the heap variable " + name + " as array<u32>");
+        bool used = false;
+        for (std::size_t position = text.find(name); position != std::string::npos; position = text.find(name, position)) {
+            const std::size_t after = position + name.size();
+            if ((position > 0 && isWordCharacter(text[position - 1])) || (after < text.size() && isWordCharacter(text[after]))) {
+                position = after;
+                continue;
+            }
+            if (const std::size_t next = skipSpaces(text, after); next < text.size() && text[next] == ':') {
+                position = after;
+                continue;
+            }
+            if (after >= text.size() || text[after] != '[')
+                return fail(ErrorCode::InvalidShader, "the paged WebGPU heap can only index the heap variable " + name);
+            const std::size_t close = findClosingBracket(text, after);
+            if (close == std::string::npos)
+                return fail(ErrorCode::InvalidShader, "an index of the heap variable " + name + " has no closing bracket");
+            const std::string index = text.substr(after + 1, close - after - 1);
+            const std::size_t next = skipSpaces(text, close + 1);
+            const bool assigned = next < text.size() && text[next] == '=' && (next + 1 >= text.size() || text[next + 1] != '=');
+            if (!assigned && next + 1 < text.size() && text[next + 1] == '=' && std::string_view("+-*/%&|^").contains(text[next]))
+                return fail(ErrorCode::InvalidShader, "the paged WebGPU heap cannot rewrite a compound assignment to " + name);
+            if (assigned) {
+                const std::size_t end = text.find(';', next);
+                const std::string value = text.substr(next + 1, end - next - 1);
+                text.replace(position, end - position, std::format("{}_set(u32({}), {})", name, index, value));
+            } else {
+                text.replace(position, close + 1 - position, std::format("{}_word(u32({}))", name, index));
+            }
+            used = true;
+        }
+        if (!used)
+            continue;
+        const std::string pageName = name + "_page";
+        std::string accessors;
+        for (std::uint32_t page = 1; page < maxPages; ++page)
+            accessors += std::format("@binding({}) @group(0) var<storage, {}> {}_{} : array<u32>;\n", getPageBinding(page, writable),
+                                     writable ? "read_write" : "read", pageName, page);
+        accessors += writePageSwitch(name, maxPages, pageShift - 2, pageName, false);
+        if (writable)
+            accessors += writePageSwitch(name, maxPages, pageShift - 2, pageName, true);
+        text += "\n" + accessors;
+    }
+    return text;
 }
 
 std::expected<std::shared_ptr<const WebGpuBindLayout>, Error> WebGpuDevice::getBindLayout(const std::span<const BindingKind> kinds) {
@@ -1268,7 +1461,19 @@ void requestDevice(const DeviceNeeds& needs, std::function<void(std::expected<vo
                     if (result != wgpu::RequestDeviceStatus::Success)
                         return ready(fail(ErrorCode::Unsupported, "the WebGPU device could not be created: " + Backend::toString(message)));
                     Backend::getGrant().device = std::move(device);
-                    ready({});
+                    wgpu::Limits limits;
+                    Backend::getGrant().device.GetLimits(&limits);
+                    const std::uint64_t probeBytes = std::min({limits.maxBufferSize, limits.maxStorageBufferBindingSize, Backend::largeBufferBytes}) & ~255ull;
+                    Backend::getGrant().device.PushErrorScope(wgpu::ErrorFilter::OutOfMemory);
+                    const wgpu::BufferDescriptor descriptor{.usage = Backend::heapUsage, .size = probeBytes};
+                    const wgpu::Buffer probe = Backend::getGrant().device.CreateBuffer(&descriptor);
+                    Backend::getGrant().device.PopErrorScope(
+                        wgpu::CallbackMode::AllowSpontaneous,
+                        [ready, probe](const wgpu::PopErrorScopeStatus status, const wgpu::ErrorType type, const wgpu::StringView) {
+                            probe.Destroy();
+                            Backend::getGrant().pagedHeap = status == wgpu::PopErrorScopeStatus::Success && type != wgpu::ErrorType::NoError;
+                            ready({});
+                        });
                 });
         });
 }
