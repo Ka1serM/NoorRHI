@@ -233,6 +233,8 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     bool exportsSemaphores = false;
     bool fifoLatestReady = false;
     bool reportsFaults = false;
+    //! Whether compute pipelines print the statistics of their executables, as their register count, when NOORRHI_PIPELINE_STATISTICS is set.
+    bool reportsStatistics = false;
     bool allowHardwareRayTracing = true;
     bool allowCooperativeMatrices = true;
     bool subgroupExtendedTypes = false;

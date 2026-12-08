@@ -1,6 +1,7 @@
 #include <array>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -626,6 +627,13 @@ std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config
         faultFeatures.deviceFault = vk::True;
         append(faultFeatures);
         extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    }
+    vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR statisticsFeatures;
+    reportsStatistics = std::getenv("NOORRHI_PIPELINE_STATISTICS") && hasExtension(*available, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    if (reportsStatistics) {
+        statisticsFeatures.pipelineExecutableInfo = vk::True;
+        append(statisticsFeatures);
+        extensions.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
     vk::PhysicalDevicePresentModeFifoLatestReadyFeaturesKHR latestReadyFeatures;
     const char* latestReadyExtension =

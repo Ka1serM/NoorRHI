@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <format>
 #include <cstring>
 #include <optional>
 #include <span>
@@ -264,13 +266,41 @@ VulkanGraphicsPipeline::~VulkanGraphicsPipeline() {
 
 namespace {
 
+//! Prints the statistics of each executable of a pipeline, as its registers and spills, to stderr.
+void printStatistics(const VulkanDevice& owner, const vk::Pipeline pipeline, const std::string& name) {
+    const vk::ResultValue<std::vector<vk::PipelineExecutablePropertiesKHR>> executables = owner.device->getPipelineExecutablePropertiesKHR({pipeline});
+    if (executables.result != vk::Result::eSuccess)
+        return;
+    for (std::uint32_t index = 0; index < executables.value.size(); ++index) {
+        const vk::ResultValue<std::vector<vk::PipelineExecutableStatisticKHR>> statistics = owner.device->getPipelineExecutableStatisticsKHR({pipeline, index});
+        if (statistics.result != vk::Result::eSuccess)
+            continue;
+        std::string line = std::format("[NoorRHI statistics] {}", name);
+        for (const vk::PipelineExecutableStatisticKHR& statistic : statistics.value) {
+            const std::string_view label(statistic.name.data());
+            switch (statistic.format) {
+            case vk::PipelineExecutableStatisticFormatKHR::eBool32: line += std::format(" | {} {}", label, statistic.value.b32 != 0); break;
+            case vk::PipelineExecutableStatisticFormatKHR::eInt64: line += std::format(" | {} {}", label, statistic.value.i64); break;
+            case vk::PipelineExecutableStatisticFormatKHR::eUint64: line += std::format(" | {} {}", label, statistic.value.u64); break;
+            case vk::PipelineExecutableStatisticFormatKHR::eFloat64: line += std::format(" | {} {}", label, statistic.value.f64); break;
+            }
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
+}
+
 std::expected<vk::Pipeline, Error> createComputePipeline(const VulkanDevice& owner, const Shader& shader, const vk::PipelineLayout layout) {
     std::expected<vk::UniqueShaderModule, Error> module = createShaderModule(owner, shader);
     if (!module)
         return std::unexpected(std::move(module.error()));
     const std::string entryPoint(shader.entryPoint);
     const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, **module, entryPoint.c_str());
-    return checkVulkan(owner.device->createComputePipeline(owner.getPipelineCache(true), {{}, stage, layout}), "vkCreateComputePipelines");
+    const vk::PipelineCreateFlags flags = owner.reportsStatistics ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR : vk::PipelineCreateFlags{};
+    std::expected<vk::Pipeline, Error> pipeline =
+        checkVulkan(owner.device->createComputePipeline(owner.getPipelineCache(true), {flags, stage, layout}), "vkCreateComputePipelines");
+    if (pipeline && owner.reportsStatistics)
+        printStatistics(owner, *pipeline, entryPoint);
+    return pipeline;
 }
 
 std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& owner, const GraphicsPipelineDesc& desc, const MoreColorFormats& moreColorFormats,
