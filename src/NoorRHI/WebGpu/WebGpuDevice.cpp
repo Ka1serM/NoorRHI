@@ -300,6 +300,8 @@ wgpu::TextureFormat getWebGpuFormat(const ImageFormat format) {
         return wgpu::TextureFormat::RGB10A2Unorm;
     case ImageFormat::B10g11r11Float:
         return wgpu::TextureFormat::RG11B10Ufloat;
+    case ImageFormat::E5b9g9r9Ufloat:
+        return wgpu::TextureFormat::RGB9E5Ufloat;
     case ImageFormat::Bc1Unorm:
         return wgpu::TextureFormat::BC1RGBAUnorm;
     case ImageFormat::Bc1Srgb:

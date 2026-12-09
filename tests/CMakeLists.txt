@@ -1,7 +1,7 @@
 set(shaders shaders/Add.slang shaders/Count.slang shaders/StorageImage.slang shaders/Triangle.slang shaders/Raster.slang shaders/RayTracing.slang
             shaders/RayQuery.slang shaders/HitFilter.slang shaders/RayGrid.slang shaders/CallableCaller.slang shaders/CallableShaders.slang shaders/Gradient.slang shaders/Matrix.slang
-            shaders/MatrixFloat.slang shaders/Scene.slang shaders/Network.slang shaders/Bound.slang shaders/BoundCompute.slang)
-set(tests Main.cpp BindGroupTest.cpp ComputeTest.cpp RenderGraphTest.cpp ImageTest.cpp RasterTest.cpp RayTracingTest.cpp GradientTest.cpp MatrixTest.cpp SceneTest.cpp)
+            shaders/MatrixFloat.slang shaders/Scene.slang shaders/Network.slang shaders/Bound.slang shaders/BoundCompute.slang shaders/Volume.slang)
+set(tests Main.cpp BindGroupTest.cpp ComputeTest.cpp RenderGraphTest.cpp ImageTest.cpp VolumeTest.cpp RasterTest.cpp RayTracingTest.cpp GradientTest.cpp MatrixTest.cpp SceneTest.cpp)
 if(NOORRHI_BACKEND STREQUAL "Vulkan")
     list(APPEND shaders shaders/ReplaceHost.slang shaders/ReplaceDonor.slang)
     list(APPEND tests SpirvModuleTest.cpp)

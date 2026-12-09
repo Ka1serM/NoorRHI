@@ -243,7 +243,8 @@ void CommandList::copy(const Image& source, const Image& destination, const Imag
     if (!list || !list->check(source && destination, ErrorCode::InvalidArgument, "copy needs two open images")
         || !list->check(!list->rendering, ErrorCode::InvalidState, "copy is not allowed inside beginRender")
         || !list->check(copy.sourceLevel < source.getMipLevels() && copy.destinationLevel < destination.getMipLevels(), ErrorCode::InvalidArgument,
-                        "the copy levels are not in the images"))
+                        "the copy levels are not in the images")
+        || !list->check(source.getDepth() == 1 && destination.getDepth() == 1, ErrorCode::InvalidArgument, "an image copy works on 2D images"))
         return;
     const std::uint32_t sourceWidth = widthOf(source, copy.sourceLevel);
     const std::uint32_t sourceHeight = heightOf(source, copy.sourceLevel);
@@ -276,7 +277,7 @@ void CommandList::copyBytes(const std::uint64_t address, const std::size_t buffe
     const std::uint32_t width = std::max(destination.getWidth() >> level, 1u);
     const std::uint32_t height = std::max(destination.getHeight() >> level, 1u);
     const bool inside = level < destination.getMipLevels() && offset <= bufferBytes
-                        && getCopyLevelByteSize(destination.getFormat(), width, height) <= bufferBytes - offset;
+                        && getCopyLevelByteSize(destination.getFormat(), width, height) * destination.getDepth() <= bufferBytes - offset;
     if (!list->check(inside, ErrorCode::InvalidArgument, "the copy level is not in the image or its rows exceed the buffer")
         || !list->check(offset % info.blockBytes == 0 && offset % 4 == 0, ErrorCode::InvalidArgument, "the copy offset is not a multiple of the block size")
         || !list->check(!info.depth && destination.getSamples() == 1, ErrorCode::InvalidArgument, "a buffer copies only to a single-sampled color image"))
@@ -298,7 +299,8 @@ void CommandList::upload(const Image& image, const std::uint32_t level, const st
         return;
     const FormatInfo info = getFormatInfo(image.getFormat());
     const bool fits = level < image.getMipLevels()
-                      && texels.size() == getLevelByteSize(image.getFormat(), std::max(image.getWidth() >> level, 1u), std::max(image.getHeight() >> level, 1u));
+                      && texels.size() == getLevelByteSize(image.getFormat(), std::max(image.getWidth() >> level, 1u), std::max(image.getHeight() >> level, 1u))
+                                              * image.getDepth();
     if (!list->check(fits, ErrorCode::InvalidArgument, "the upload must hold exactly one level of the image")
         || !list->check(!info.depth && image.getSamples() == 1, ErrorCode::InvalidArgument, "upload works on single-sampled color images"))
         return;

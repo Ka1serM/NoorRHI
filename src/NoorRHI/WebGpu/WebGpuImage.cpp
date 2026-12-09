@@ -95,6 +95,8 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     const bool depth = hasUsage(desc.usage, ImageUsage::DepthAttachment);
     if (std::expected<void, Error> checked = Backend::checkImageDesc(desc); !checked)
         return checked;
+    if (desc.depth > 1)
+        return fail(ErrorCode::Unsupported, "the WebGPU backend has no 3D images");
     auto& owner = static_cast<Backend::WebGpuDevice&>(*Backend::Access::get(device));
     if (std::expected<void, Error> supported = checkSupport(owner, desc); !supported)
         return supported;

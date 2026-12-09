@@ -254,6 +254,23 @@ public struct UintStorageTextureHandle {
     public uint2 GetDimensions() { return noorrhi_storage_dimensions(value); }
 }
 
+//! The WebGPU backend has no 3D images (DeviceFeatures::maxVolumeSide is 0), so these read nothing.
+public struct Texture3DHandle {
+    public uint value;
+    public float4 SampleLevel(SamplerHandle sampler, float3 uvw, float lod) { return float4(0.0); }
+    public float4 Load(int3 coord, int mip = 0) { return float4(0.0); }
+    public uint3 GetDimensions(uint mip = 0) { return uint3(0u); }
+}
+
+public struct StorageTexture3DHandle {
+    public uint value;
+    public __subscript(uint3 coord) -> float4 {
+        get { return float4(0.0); }
+        [nonmutating] set {}
+    }
+    public uint3 GetDimensions() { return uint3(0u); }
+}
+
 #else
 
 //! Slang's default bindless layout shares one binding between image types, which needs VK_EXT_mutable_descriptor_type.
@@ -390,6 +407,34 @@ public struct UintStorageTextureHandle {
         uint width, height;
         resource().GetDimensions(width, height);
         return uint2(width, height);
+    }
+}
+
+//! The sampled handle of a 3D image.
+public struct Texture3DHandle {
+    public uint value;
+    Texture3D<float4> resource() { return ResourceDescriptorHeap[NonUniformResourceIndex(value)]; }
+    public float4 SampleLevel(SamplerHandle sampler, float3 uvw, float lod) { return resource().SampleLevel(sampler.resource(), uvw, lod); }
+    public float4 Load(int3 coord, int mip = 0) { return resource().Load(int4(coord, mip)); }
+    public uint3 GetDimensions(uint mip = 0) {
+        uint width, height, depth, levels;
+        resource().GetDimensions(mip, width, height, depth, levels);
+        return uint3(width, height, depth);
+    }
+}
+
+//! The storage handle of a 3D image.
+public struct StorageTexture3DHandle {
+    public uint value;
+    RWTexture3D<float4> resource() { return ResourceDescriptorHeap[NonUniformResourceIndex(value)]; }
+    public __subscript(uint3 coord) -> float4 {
+        get { return resource()[coord]; }
+        [nonmutating] set { resource()[coord] = newValue; }
+    }
+    public uint3 GetDimensions() {
+        uint width, height, depth;
+        resource().GetDimensions(width, height, depth);
+        return uint3(width, height, depth);
     }
 }
 

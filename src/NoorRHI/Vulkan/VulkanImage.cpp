@@ -16,7 +16,7 @@ std::expected<void, Error> createImageView(Backend::VulkanImage& image, const bo
     const vk::ImageViewUsageCreateInfo usage(storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled);
     //! A sampled view of a depth and stencil image may have only one aspect.
     const vk::ImageAspectFlags aspect = storage ? image.aspect : image.aspect & ~vk::ImageAspectFlagBits::eStencil;
-    const vk::ImageViewCreateInfo info({}, image.image, vk::ImageViewType::e2D, image.format, components, {aspect, 0, image.mipLevels, 0, 1}, &usage);
+    const vk::ImageViewCreateInfo info({}, image.image, image.depth > 1 ? vk::ImageViewType::e3D : vk::ImageViewType::e2D, image.format, components, {aspect, 0, image.mipLevels, 0, 1}, &usage);
     std::expected<vk::UniqueImageView, Error> view = Backend::checkVulkan(image.device->device->createImageViewUnique(info), "vkCreateImageView");
     if (!view)
         return std::unexpected(std::move(view.error()));
@@ -118,10 +118,12 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
         result->aspect |= vk::ImageAspectFlagBits::eStencil;
     result->width = desc.width;
     result->height = desc.height;
+    result->depth = desc.depth;
     result->mipLevels = desc.mipLevels;
 
     const vk::ExternalMemoryImageCreateInfo externalInfo(Backend::externalMemoryHandle);
-    const vk::ImageCreateInfo createInfo({}, vk::ImageType::e2D, result->format, {desc.width, desc.height, 1}, desc.mipLevels, 1,
+    const vk::ImageCreateInfo createInfo({}, desc.depth > 1 ? vk::ImageType::e3D : vk::ImageType::e2D, result->format, {desc.width, desc.height, desc.depth},
+                                         desc.mipLevels, 1,
                                          static_cast<vk::SampleCountFlagBits>(desc.samples), vk::ImageTiling::eOptimal, usageFlags, owner.getSharing(),
                                          owner.sharedFamilies, vk::ImageLayout::eUndefined, external ? &externalInfo : nullptr);
     if (external) {
@@ -143,7 +145,8 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     }
 
     std::expected<vk::UniqueImageView, Error> view =
-        Backend::checkVulkan(owner.device->createImageViewUnique({{}, result->image, vk::ImageViewType::e2D, result->format, {}, {result->aspect, 0, 1, 0, 1}}),
+        Backend::checkVulkan(owner.device->createImageViewUnique({{}, result->image, desc.depth > 1 ? vk::ImageViewType::e3D : vk::ImageViewType::e2D,
+                                                                  result->format, {}, {result->aspect, 0, 1, 0, 1}}),
                              "vkCreateImageView");
     if (!view)
         return std::unexpected(std::move(view.error()));
@@ -182,6 +185,7 @@ std::expected<void, Error> Image::open(Device& device, const ImageDesc& desc) {
     backend = std::move(result);
     width = desc.width;
     height = desc.height;
+    this->depth = desc.depth;
     mipLevels = desc.mipLevels;
     samples = desc.samples;
     format = desc.format;
@@ -209,8 +213,8 @@ std::expected<void, Error> VulkanImage::upload(const std::span<const std::byte> 
             const vk::Offset3D extent = getExtent(level);
             const auto levelWidth = static_cast<std::uint32_t>(extent.x);
             const auto levelHeight = static_cast<std::uint32_t>(extent.y);
-            copies.emplace_back(offset, 0, 0, vk::ImageSubresourceLayers(aspect, level, 0, 1), vk::Offset3D{}, vk::Extent3D{levelWidth, levelHeight, 1});
-            offset += getLevelByteSize(publicFormat, levelWidth, levelHeight);
+            copies.emplace_back(offset, 0, 0, vk::ImageSubresourceLayers(aspect, level, 0, 1), vk::Offset3D{}, vk::Extent3D{levelWidth, levelHeight, depth});
+            offset += getLevelByteSize(publicFormat, levelWidth, levelHeight) * depth;
         }
         list.synchronize(vk::PipelineStageFlagBits2::eAllTransfer);
         list.pool.commands.copyBufferToImage(staged->buffer, image, vk::ImageLayout::eGeneral, copies);

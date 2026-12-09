@@ -221,6 +221,8 @@ vk::Format getVulkanFormat(const ImageFormat format) {
         return vk::Format::eA2B10G10R10UnormPack32;
     case ImageFormat::B10g11r11Float:
         return vk::Format::eB10G11R11UfloatPack32;
+    case ImageFormat::E5b9g9r9Ufloat:
+        return vk::Format::eE5B9G9R9UfloatPack32;
     case ImageFormat::Bc1Unorm:
         return vk::Format::eBc1RgbaUnormBlock;
     case ImageFormat::Bc1Srgb:
@@ -528,6 +530,15 @@ std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config
     exportsSemaphores = hasExtension(*available, externalSemaphoreExtension);
     if (exportsSemaphores)
         extensions.push_back(externalSemaphoreExtension);
+    if (hasExtension(*available, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+        vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceExternalMemoryHostPropertiesEXT> host;
+        physicalDevice.getProperties2(&host.get<vk::PhysicalDeviceProperties2>());
+        hostImportAlignment = host.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>().minImportedHostPointerAlignment;
+        features.hostBuffers = hostImportAlignment != 0;
+        if (features.hostBuffers)
+            extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+    }
+    features.maxVolumeSide = physicalDevice.getProperties().limits.maxImageDimension3D;
 
     vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features, vk::PhysicalDeviceVulkan12Features> supported;
     physicalDevice.getFeatures2(&supported.get<vk::PhysicalDeviceFeatures2>());

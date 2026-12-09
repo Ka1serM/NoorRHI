@@ -42,6 +42,10 @@ struct DeviceFeatures {
     bool shaderFloat16 = false;
     //! Images in the formats Bc1Unorm to Bc7Srgb.
     bool blockCompression = false;
+    //! Buffers that read host memory in place, as Buffer::openHost makes them.
+    bool hostBuffers = false;
+    //! The largest side of a 3D image, which Texture3DHandle samples; 0 when the backend has no 3D images.
+    std::uint32_t maxVolumeSide = 0;
     std::uint32_t minSubgroupSize = 0;
     std::vector<CooperativeMatrixShape> cooperativeMatrixShapes;
 };

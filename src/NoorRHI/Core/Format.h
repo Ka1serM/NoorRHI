@@ -43,6 +43,8 @@ enum class ImageFormat : std::uint8_t {
     Bc7Srgb,
     //! A stencil without depth, one byte per sample; RmlUi clips with the stencil only.
     S8Uint,
+    //! Three unsigned floats of 9-bit mantissas and a shared 5-bit exponent, red in the low bits.
+    E5b9g9r9Ufloat,
 };
 
 enum class ImageUsage : std::uint32_t {

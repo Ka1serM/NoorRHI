@@ -238,6 +238,8 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     bool allowHardwareRayTracing = true;
     bool allowCooperativeMatrices = true;
     bool subgroupExtendedTypes = false;
+    //! The alignment of host memory that a buffer imports with VK_EXT_external_memory_host; 0 without it.
+    vk::DeviceSize hostImportAlignment = 0;
     vk::PhysicalDeviceAccelerationStructurePropertiesKHR accelerationProperties;
     vk::PhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingProperties;
     float timestampPeriod = 1.0f;
@@ -325,6 +327,7 @@ struct VulkanImage final : Image {
     vk::ImageAspectFlags aspect = vk::ImageAspectFlagBits::eColor;
     std::uint32_t width = 0;
     std::uint32_t height = 0;
+    std::uint32_t depth = 1;
     std::uint32_t mipLevels = 1;
 
     vk::ImageView viewOf(std::uint32_t level) const { return level == 0 ? *view : *levelViews[level - 1]; }

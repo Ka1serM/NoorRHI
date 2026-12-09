@@ -21,6 +21,10 @@ std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device
     return result;
 }
 
+std::expected<std::shared_ptr<Buffer>, Error> openHostBuffer(NoorRHI::Device&, const void*, std::size_t) {
+    return fail(ErrorCode::Unsupported, "WebGPU cannot read host memory in place");
+}
+
 WebGpuBuffer::~WebGpuBuffer() {
     if (device)
         device->release(address, alignUp(size, 4));

@@ -25,6 +25,13 @@ std::expected<void, Error> Backend::checkImageDesc(const ImageDesc& desc) {
         return fail(ErrorCode::InvalidArgument, "only images with no usage but Sampled, Bindless and ColorAttachment have mip chains");
     if (info.blockExtent > 1 && !isTextureOnly(desc.usage))
         return fail(ErrorCode::InvalidArgument, "block-compressed images have no usage but Sampled and Bindless");
+    if (desc.depth == 0)
+        return fail(ErrorCode::InvalidArgument, "an image needs a depth");
+    if (desc.depth > 1) {
+        constexpr auto volumeUsage = static_cast<std::uint32_t>(ImageUsage::Sampled | ImageUsage::Bindless | ImageUsage::Storage);
+        if ((static_cast<std::uint32_t>(desc.usage) & ~volumeUsage) != 0 || desc.mipLevels != 1 || desc.samples != 1 || info.blockExtent > 1 || info.depth)
+            return fail(ErrorCode::InvalidArgument, "a 3D image has one level and one sample, no usage but Sampled, Bindless and Storage, and a plain color format");
+    }
     if (desc.samples != 1 && desc.samples != 4)
         return fail(ErrorCode::InvalidArgument, "an image has 1 or 4 samples");
     if (desc.samples > 1 && (!attachmentOnly || desc.mipLevels > 1 || info.integer))
@@ -33,7 +40,7 @@ std::expected<void, Error> Backend::checkImageDesc(const ImageDesc& desc) {
 }
 
 std::expected<void, Error> Image::upload(const std::span<const std::byte> pixels) {
-    const bool baseLevel = pixels.size() == getLevelByteSize(format, width, height);
+    const bool baseLevel = pixels.size() == getLevelByteSize(format, width, height) * depth;
     if (!backend || (!baseLevel && pixels.size() != getByteSize()))
         return fail(ErrorCode::InvalidArgument, "the upload must hold the base level or the whole mip chain of the image");
     const FormatInfo info = getFormatInfo(format);
@@ -52,6 +59,8 @@ std::expected<void, Error> Image::download(const std::span<std::byte> destinatio
 std::expected<void, Error> Image::download(const std::span<std::byte> destination, const Rect region, const std::uint32_t level) const {
     if (!backend || region.x < 0 || region.y < 0 || level >= mipLevels)
         return fail(ErrorCode::InvalidArgument, "the download region exceeds the image");
+    if (depth > 1)
+        return fail(ErrorCode::Unsupported, "a 3D image does not download");
     const std::uint32_t width = std::max(this->width >> level, 1u);
     const std::uint32_t height = std::max(this->height >> level, 1u);
     const auto x = static_cast<std::uint32_t>(region.x);

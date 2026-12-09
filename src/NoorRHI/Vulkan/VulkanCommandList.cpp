@@ -348,7 +348,7 @@ void VulkanCommandList::copy(const std::uint64_t address, const Image& destinati
     const FormatInfo info = getFormatInfo(to.publicFormat);
     const std::uint32_t width = std::max(to.width >> level, 1u);
     const std::uint32_t height = std::max(to.height >> level, 1u);
-    const std::size_t bytes = getCopyLevelByteSize(to.publicFormat, width, height);
+    const std::size_t bytes = getCopyLevelByteSize(to.publicFormat, width, height) * to.depth;
     const std::optional<BufferRange> buffer = device->findBuffer(address);
     if (!check(buffer.has_value() && bytes <= buffer->size, ErrorCode::InvalidArgument, "the copy range is not inside a buffer of this device"))
         return;
@@ -356,7 +356,8 @@ void VulkanCommandList::copy(const std::uint64_t address, const Image& destinati
     const std::uint32_t rowLength = getCopyRowPitch(to.publicFormat, width) / info.blockBytes * info.blockExtent;
     pool.commands.copyBufferToImage(
         buffer->buffer, to.image, vk::ImageLayout::eGeneral,
-        vk::BufferImageCopy(buffer->offset, rowLength, 0, vk::ImageSubresourceLayers(to.aspect, level, 0, 1), vk::Offset3D{}, vk::Extent3D{width, height, 1}));
+        vk::BufferImageCopy(buffer->offset, rowLength, height, vk::ImageSubresourceLayers(to.aspect, level, 0, 1), vk::Offset3D{},
+                            vk::Extent3D{width, height, to.depth}));
 }
 
 void VulkanCommandList::upload(const Image& destination, const std::uint32_t level, const std::span<const std::byte> texels) {
@@ -365,7 +366,7 @@ void VulkanCommandList::upload(const Image& destination, const std::uint32_t lev
     if (!staged)
         return static_cast<void>(check(false, staged.error().code, staged.error().message));
     synchronizeCopy({}, std::array{getImageRange(to.image)});
-    const vk::Extent3D extent{std::max(to.width >> level, 1u), std::max(to.height >> level, 1u), 1};
+    const vk::Extent3D extent{std::max(to.width >> level, 1u), std::max(to.height >> level, 1u), to.depth};
     pool.commands.copyBufferToImage(staged->buffer, to.image, vk::ImageLayout::eGeneral,
                                     vk::BufferImageCopy(staged->offset, 0, 0, vk::ImageSubresourceLayers(to.aspect, level, 0, 1), vk::Offset3D{}, extent));
 }

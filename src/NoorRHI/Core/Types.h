@@ -146,6 +146,9 @@ struct StorageTextureHandle {
 
 using UintTextureHandle = TextureHandle;
 using UintStorageTextureHandle = StorageTextureHandle;
+//! The handles of a 3D image, which Image::getSampledHandle and getStorageHandle give.
+using Texture3DHandle = TextureHandle;
+using StorageTexture3DHandle = StorageTextureHandle;
 
 struct SamplerHandle {
     std::uint32_t value = 0;

@@ -17,6 +17,7 @@ namespace Backend {
 struct Access;
 struct Buffer;
 std::expected<std::shared_ptr<Buffer>, Error> openBuffer(NoorRHI::Device& device, std::size_t bytes, std::size_t alignment, BufferMemory memory);
+std::expected<std::shared_ptr<Buffer>, Error> openHostBuffer(NoorRHI::Device& device, const void* data, std::size_t bytes);
 std::uint64_t getAddress(const Buffer& buffer);
 std::expected<void, Error> uploadBuffer(Buffer& buffer, const void* data, std::size_t bytes, std::size_t offset);
 std::expected<void, Error> clearBuffer(Buffer& buffer);
@@ -50,6 +51,20 @@ public:
         backend = std::move(*opened);
         address = Backend::getAddress(*backend);
         count = elementCount;
+        return {};
+    }
+
+    //! A buffer that the GPU reads from host memory in place, without a copy, when the device has DeviceFeatures::hostBuffers. The memory stays
+    //! valid and unchanged until the GPU's last use of the buffer ends; uploads, clears and downloads fail.
+    [[nodiscard]] std::expected<void, Error> openHost(Device& device, const std::span<const T> data) {
+        if (data.empty())
+            return fail(ErrorCode::InvalidArgument, "a host buffer needs at least one element");
+        std::expected<std::shared_ptr<Backend::Buffer>, Error> opened = Backend::openHostBuffer(device, data.data(), data.size_bytes());
+        if (!opened)
+            return std::unexpected(std::move(opened.error()));
+        backend = std::move(*opened);
+        address = Backend::getAddress(*backend);
+        count = data.size();
         return {};
     }
 
