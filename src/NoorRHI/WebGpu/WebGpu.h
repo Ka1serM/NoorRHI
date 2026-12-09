@@ -127,7 +127,8 @@ struct GroupLayout {
 };
 
 struct GpuHeap {
-    wgpu::Buffer buffer;
+    //! A paged heap keeps each page in its own buffer, because Firefox fails a single buffer of more than about 150 MB.
+    std::vector<wgpu::Buffer> pages;
     RangeAllocator ranges;
 };
 
@@ -147,7 +148,20 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     //! A list takes the vectors that the last closed list emptied, so recording a frame does not grow them again.
     std::uint64_t openList(WebGpuCommandList& list);
     void closeList(WebGpuCommandList& list);
-    const wgpu::Buffer& getBuffer(std::uint64_t address) const { return heaps[address >> 32].buffer; }
+    bool isPaged() const { return pageShift < 32; }
+    std::uint64_t getPageBytes() const { return std::uint64_t{1} << pageShift; }
+    //! Only the plain heap is paged.
+    std::size_t getPage(std::uint64_t address) const { return (address >> 32) != 0 ? 0 : (address & addressOffsetMask) >> pageShift; }
+    const wgpu::Buffer& getBuffer(std::uint64_t address) const { return heaps[address >> 32].pages[getPage(address)]; }
+    std::uint64_t getBufferOffset(std::uint64_t address) const {
+        return (address >> 32) != 0 ? address & addressOffsetMask : address & addressOffsetMask & (getPageBytes() - 1);
+    }
+    //! Visits each part of a heap range that lies in one buffer with the buffer, the offset in it, the offset in the range, and the size of the part.
+    void forEachPage(std::uint64_t address, std::uint64_t size,
+                     const std::function<void(const wgpu::Buffer&, std::uint64_t, std::uint64_t, std::uint64_t)>& visit) const;
+    std::uint32_t getPageBinding(std::uint32_t page, bool writable) const;
+    //! A paged device reads and writes the heap variables at bindings through accessors that pick the page of each word.
+    std::expected<std::string, Error> pageHeap(std::string text, std::span<const std::uint32_t> bindings) const;
     std::expected<void, Error> download(std::uint64_t size, const std::function<void(const wgpu::CommandEncoder&, const wgpu::Buffer&)>& record,
                                         const std::function<void(std::span<const std::byte>)>& read);
     std::expected<Token, Error> submitCommands(const wgpu::CommandBuffer& commands);
@@ -190,6 +204,7 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     bool float32Filterable = false;
     bool componentSwizzle = false;
     bool formatsTier1 = false;
+    bool rg11b10Renderable = false;
     bool depthStencil = false;
     bool multiDrawIndirect = false;
     bool indirectDraws = false;
@@ -199,6 +214,12 @@ struct WebGpuDevice final : Device, std::enable_shared_from_this<WebGpuDevice> {
     std::recursive_mutex mutex;
     std::array<GpuHeap, 2> heaps;
     std::uint64_t heapLimit = 0;
+    std::uint32_t pageShift = 32;
+    std::uint32_t maxPages = 1;
+    //! The page bindings without a page hold one small buffer each, since two writable bindings of one buffer alias.
+    std::vector<wgpu::Buffer> missingPages;
+    //! A texel row that crosses a page reaches its image through this buffer.
+    wgpu::Buffer rowScratch;
     wgpu::Buffer staging;
     wgpu::Buffer argumentBuffer;
     wgpu::Buffer indirect;
@@ -269,6 +290,7 @@ private:
     std::expected<void, Error> createEmptyResources();
     std::expected<void, Error> growHeap(BufferMemory memory, std::uint64_t required);
     std::expected<void, Error> resizeHeap(BufferMemory memory, std::uint64_t size);
+    std::expected<void, Error> resizePages(std::size_t count);
     std::expected<void, Error> growSampledPool(SampledPool& pool);
     std::expected<void, Error> resizeSampledPool(SampledPool& pool, std::uint32_t capacity);
     std::expected<std::uint64_t, Error> allocateNode(SampledPool& pool, std::uint32_t depth);

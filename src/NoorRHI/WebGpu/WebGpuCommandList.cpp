@@ -391,7 +391,7 @@ struct Replayer {
         settle(command.pipeline->bindings);
         if (command.indirect != 0) {
             endCompute();
-            encoder.CopyBufferToBuffer(device.heaps[0].buffer, command.indirect, device.indirect, indirectSlot, 12);
+            encoder.CopyBufferToBuffer(device.getBuffer(command.indirect), device.getBufferOffset(command.indirect), device.indirect, indirectSlot, 12);
         }
         beginCompute();
         bind(compute, *command.pipeline, device.computeGroup, device.plainComputeGroup, command.root);
@@ -414,9 +414,12 @@ struct Replayer {
 
     void countDraws(const std::span<const CountJob> jobs) {
         if (!countGroup) {
-            const std::array entries{wgpu::BindGroupEntry{.binding = 0, .buffer = device.heaps[0].buffer},
-                                     wgpu::BindGroupEntry{.binding = 1, .buffer = device.heaps[1].buffer},
-                                     wgpu::BindGroupEntry{.binding = 2, .buffer = device.drawScratch}};
+            std::vector entries{wgpu::BindGroupEntry{.binding = 0, .buffer = device.heaps[0].pages[0]},
+                                wgpu::BindGroupEntry{.binding = 1, .buffer = device.heaps[1].pages[0]},
+                                wgpu::BindGroupEntry{.binding = 2, .buffer = device.drawScratch}};
+            for (std::uint32_t page = 1; page < device.maxPages; ++page)
+                entries.push_back({.binding = device.getPageBinding(page, false),
+                                   .buffer = page < device.heaps[0].pages.size() ? device.heaps[0].pages[page] : device.missingPages[page - 1]});
             const wgpu::BindGroupDescriptor descriptor{.layout = device.countGroupLayout, .entryCount = entries.size(), .entries = entries.data()};
             countGroup = device.device.CreateBindGroup(&descriptor);
         }
@@ -530,31 +533,34 @@ struct Replayer {
         const bool indexed = command.indices != 0;
         //! The indirect arguments count their first index from the bound offset, so an indirect draw binds the heap at its offset.
         const bool direct = command.drawCount == 0;
-        if (indexed && direct && boundIndices != device.heaps[0].buffer.Get()) {
-            render.SetIndexBuffer(device.heaps[0].buffer, wgpu::IndexFormat::Uint32);
-            boundIndices = device.heaps[0].buffer.Get();
+        const wgpu::Buffer& indices = device.getBuffer(command.indices);
+        if (indexed && direct && boundIndices != indices.Get()) {
+            render.SetIndexBuffer(indices, wgpu::IndexFormat::Uint32);
+            boundIndices = indices.Get();
         }
         if (indexed && !direct) {
-            render.SetIndexBuffer(device.heaps[0].buffer, wgpu::IndexFormat::Uint32, command.indices);
+            render.SetIndexBuffer(indices, wgpu::IndexFormat::Uint32, device.getBufferOffset(command.indices));
             boundIndices = nullptr;
         }
         if (direct && indexed)
-            render.DrawIndexed(command.elementCount, command.instanceCount, static_cast<std::uint32_t>(command.indices / sizeof(std::uint32_t)));
+            render.DrawIndexed(command.elementCount, command.instanceCount,
+                               static_cast<std::uint32_t>(device.getBufferOffset(command.indices) / sizeof(std::uint32_t)));
         else if (command.drawCount == 0)
             render.Draw(command.elementCount, command.instanceCount);
-        const wgpu::Buffer& buffer = command.scratch ? device.drawScratch : device.heaps[0].buffer;
+        const wgpu::Buffer& buffer = command.scratch ? device.drawScratch : device.getBuffer(command.indirect);
+        const std::uint64_t indirect = command.scratch ? command.indirect : device.getBufferOffset(command.indirect);
         if (command.drawCount != 0 && device.multiDrawIndirect && command.indices != 0)
-            render.MultiDrawIndexedIndirect(buffer, command.indirect, command.drawCount);
+            render.MultiDrawIndexedIndirect(buffer, indirect, command.drawCount);
         else if (command.drawCount != 0 && device.multiDrawIndirect)
-            render.MultiDrawIndirect(buffer, command.indirect, command.drawCount);
+            render.MultiDrawIndirect(buffer, indirect, command.drawCount);
         if (device.multiDrawIndirect)
             return {};
         const std::uint64_t stride = command.indices != 0 ? sizeof(DrawIndexedArgs) : sizeof(DrawArgs);
         for (std::uint32_t index = 0; index < command.drawCount; ++index)
             if (command.indices != 0)
-                render.DrawIndexedIndirect(buffer, command.indirect + index * stride);
+                render.DrawIndexedIndirect(buffer, indirect + index * stride);
             else
-                render.DrawIndirect(buffer, command.indirect + index * stride);
+                render.DrawIndirect(buffer, indirect + index * stride);
         return {};
     }
 
@@ -627,8 +633,9 @@ struct Replayer {
         return {};
     }
 
-    //! The rows of the level start at multiples of getCopyRowPitch from offset.
-    void copyToImage(const wgpu::Buffer& buffer, const std::uint64_t offset, const WebGpuImage& to, const std::uint32_t level) {
+    //! The rows of the level start at multiples of getCopyRowPitch from offset; firstRow and rowCount pick block rows of the level.
+    void copyToImage(const wgpu::Buffer& buffer, const std::uint64_t offset, const WebGpuImage& to, const std::uint32_t level, const std::uint32_t firstRow = 0,
+                     std::uint32_t rowCount = 0) {
         endCompute();
         if (level >= to.mipLevels)
             return;
@@ -636,23 +643,46 @@ struct Replayer {
         const std::uint32_t width = std::max(to.width >> level, 1u);
         const std::uint32_t height = std::max(to.height >> level, 1u);
         const std::uint32_t columns = (width + info.blockExtent - 1) / info.blockExtent;
-        const std::uint32_t rows = (height + info.blockExtent - 1) / info.blockExtent;
-        const wgpu::TexelCopyBufferInfo source{.layout = {.offset = offset, .bytesPerRow = getCopyRowPitch(to.format, width), .rowsPerImage = rows},
+        if (rowCount == 0)
+            rowCount = (height + info.blockExtent - 1) / info.blockExtent;
+        const wgpu::TexelCopyBufferInfo source{.layout = {.offset = offset, .bytesPerRow = getCopyRowPitch(to.format, width), .rowsPerImage = rowCount},
                                                .buffer = buffer};
-        const wgpu::Extent3D extent{columns * info.blockExtent, rows * info.blockExtent, 1};
+        const wgpu::Extent3D extent{columns * info.blockExtent, rowCount * info.blockExtent, 1};
         std::vector<TextureRegion> regions;
         if (level < to.getPrimaryLevels())
             regions.push_back(device.getPrimary(to));
         if (to.isShadowed() && level < to.sampled.levels)
             regions.push_back(device.getSampled(to));
         for (const TextureRegion& region : regions) {
-            const wgpu::TexelCopyTextureInfo target{.texture = region.texture, .mipLevel = level, .origin = {region.x >> level, region.y >> level, region.layer}};
+            const wgpu::TexelCopyTextureInfo target{
+                .texture = region.texture, .mipLevel = level, .origin = {region.x >> level, (region.y >> level) + firstRow * info.blockExtent, region.layer}};
             encoder.CopyBufferToTexture(&source, &target, &extent);
         }
     }
 
+    //! A level that crosses a page copies the rows of each page, and a row that crosses a page goes through the row scratch buffer.
     std::expected<void, Error> operator()(const BufferCopyCommand& command) {
-        copyToImage(device.getBuffer(command.address), command.address & addressOffsetMask, *command.destination, command.level);
+        const WebGpuImage& to = *command.destination;
+        const FormatInfo info = getFormatInfo(to.format);
+        const std::uint32_t width = std::max(to.width >> command.level, 1u);
+        const std::uint32_t rows = (std::max(to.height >> command.level, 1u) + info.blockExtent - 1) / info.blockExtent;
+        const std::uint64_t pitch = getCopyRowPitch(to.format, width);
+        const std::uint64_t rowBytes = alignUp(std::uint64_t{(width + info.blockExtent - 1) / info.blockExtent} * info.blockBytes, 4);
+        for (std::uint32_t row = 0; row < rows;) {
+            const std::uint64_t address = command.address + row * pitch;
+            const std::uint64_t room = device.getPageBytes() - device.getBufferOffset(address);
+            const std::uint32_t fitting = room < rowBytes ? 0 : static_cast<std::uint32_t>(std::min<std::uint64_t>((room - rowBytes) / pitch + 1, rows - row));
+            if (fitting != 0) {
+                copyToImage(device.getBuffer(address), device.getBufferOffset(address), to, command.level, row, fitting);
+                row += fitting;
+                continue;
+            }
+            device.forEachPage(address, rowBytes, [&](const wgpu::Buffer& buffer, const std::uint64_t at, const std::uint64_t part, const std::uint64_t bytes) {
+                encoder.CopyBufferToBuffer(buffer, at, device.rowScratch, part, bytes);
+            });
+            copyToImage(device.rowScratch, 0, to, command.level, row, 1);
+            ++row;
+        }
         return {};
     }
 
@@ -663,13 +693,17 @@ struct Replayer {
 
     std::expected<void, Error> operator()(const UploadCommand& command) {
         endCompute();
-        encoder.CopyBufferToBuffer(device.staging, command.stagingOffset, device.getBuffer(command.address), command.address & addressOffsetMask, command.size);
+        device.forEachPage(command.address, command.size, [&](const wgpu::Buffer& buffer, const std::uint64_t at, const std::uint64_t part, const std::uint64_t bytes) {
+            encoder.CopyBufferToBuffer(device.staging, command.stagingOffset + part, buffer, at, bytes);
+        });
         return {};
     }
 
     std::expected<void, Error> operator()(const DownloadCommand& command) {
         endCompute();
-        encoder.CopyBufferToBuffer(device.getBuffer(command.address), command.address & addressOffsetMask, command.readback->buffer, 0, command.size);
+        device.forEachPage(command.address, command.size, [&](const wgpu::Buffer& buffer, const std::uint64_t at, const std::uint64_t part, const std::uint64_t bytes) {
+            encoder.CopyBufferToBuffer(buffer, at, command.readback->buffer, part, bytes);
+        });
         return {};
     }
 

@@ -104,7 +104,10 @@ std::expected<Backend::WebGpuPreparedShader, Error> translateModule(const Backen
         return fail(ErrorCode::Unsupported, "a WebGPU shader with storage images needs the texture-formats-tier2 feature");
     if (std::expected<void, Error> moved = moveUnusedPools(wgsl, owner.sampledRanges); !moved)
         return std::unexpected(std::move(moved.error()));
-    return Backend::WebGpuPreparedShader{wgsl.getText()};
+    std::expected<std::string, Error> paged = owner.pageHeap(wgsl.getText(), std::array{Backend::heapBinding, Backend::heapReadBinding});
+    if (!paged)
+        return std::unexpected(std::move(paged.error()));
+    return Backend::WebGpuPreparedShader{std::move(*paged)};
 }
 
 std::expected<Backend::WebGpuShaderModule, Error> compileModule(Backend::WebGpuDevice& owner, const std::string_view code) {

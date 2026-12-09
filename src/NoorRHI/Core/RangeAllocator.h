@@ -11,7 +11,8 @@ public:
     RangeAllocator() = default;
     explicit RangeAllocator(std::uint64_t size);
 
-    std::optional<std::uint64_t> allocate(std::uint64_t size, std::uint64_t alignment);
+    //! With a page size, a range of at most one page stays inside one page and a larger range starts at a page.
+    std::optional<std::uint64_t> allocate(std::uint64_t size, std::uint64_t alignment, std::uint64_t page = 0);
     void release(std::uint64_t offset, std::uint64_t size);
     void grow(std::uint64_t newSize);
     //! The end of the last allocated range; the space after it is free.

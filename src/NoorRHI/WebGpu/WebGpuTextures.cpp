@@ -249,7 +249,7 @@ std::expected<SampledSlot, Error> WebGpuDevice::allocateSampled(const ImageForma
         slot.index = nextTextureIndex++;
     }
     const std::array<std::uint32_t, 4> entry{slot.binding | slot.layer << 8, slot.x | slot.y << 16, width | height << 16, slot.levels | (poolFormat != format ? srgbEntryBit : 0u)};
-    queue.WriteBuffer(heaps[0].buffer, textureTableAddress + std::uint64_t{slot.index} * sizeof(entry), entry.data(), sizeof(entry));
+    queue.WriteBuffer(heaps[0].pages[0], textureTableAddress + std::uint64_t{slot.index} * sizeof(entry), entry.data(), sizeof(entry));
     return slot;
 }
 
@@ -328,7 +328,7 @@ std::expected<std::uint32_t, Error> WebGpuDevice::allocateStorageLayer(const std
         pool.extents.resize(layer + 1);
     pool.extents[layer] = {width, height};
     const std::array<std::uint32_t, 2> extent{width, height};
-    queue.WriteBuffer(heaps[0].buffer, storageExtentAddress + (std::uint64_t{index} * storageLayerCapacity + layer) * sizeof(extent), extent.data(),
+    queue.WriteBuffer(heaps[0].pages[0], storageExtentAddress + (std::uint64_t{index} * storageLayerCapacity + layer) * sizeof(extent), extent.data(),
                       sizeof(extent));
     return layer;
 }
