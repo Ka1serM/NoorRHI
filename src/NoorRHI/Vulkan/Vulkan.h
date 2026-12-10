@@ -467,12 +467,18 @@ struct VulkanAccelerationStructure final : AccelerationStructure {
     ~VulkanAccelerationStructure() override;
 
     std::expected<void, Error> refit() override;
-    std::expected<void, Error> update(std::span<const InstanceRecord> records) override;
+    std::expected<void, Error> update(std::span<const InstanceRecord> records, const MotionRecords& motion) override;
     std::expected<void, Error> update(Ptr<InstanceRecord> records, std::uint32_t count) override;
 
-    std::expected<void, Error> build(vk::BuildAccelerationStructureModeKHR mode, std::span<const std::byte> records);
+    std::expected<void, Error> buildBottom(vk::BuildAccelerationStructureModeKHR mode, std::span<const uint4> deformWords);
+    std::expected<void, Error> buildTop(vk::BuildAccelerationStructureModeKHR mode, std::span<const InstanceRecord> records, const MotionRecords& motion);
+    std::expected<void, Error> buildTop(vk::BuildAccelerationStructureModeKHR mode, std::uint64_t records);
+    void record(VulkanCommandList& list, vk::BuildAccelerationStructureModeKHR mode);
+    void recordBoxes(VulkanCommandList& list) const;
+    std::expected<void, Error> openUnitBox();
 
     std::shared_ptr<VulkanDevice> device;
+    std::shared_ptr<const SoftwareBuildKernels> kernels;
     vk::AccelerationStructureKHR structure;
     Allocation storage;
     Allocation scratch;
@@ -481,6 +487,19 @@ struct VulkanAccelerationStructure final : AccelerationStructure {
     vk::BuildAccelerationStructureFlagsKHR flags;
     std::vector<vk::AccelerationStructureGeometryKHR> geometries;
     std::vector<std::uint32_t> primitiveCounts;
+    std::vector<TriangleGeometry> sources;
+    Allocation boundsMemory;
+    Allocation boxes;
+    Allocation deformMemory;
+    //! Per deforming triangle and key, its first corner and its two edges as three float4, which a timed query reads in one place.
+    Allocation packed;
+    //! The 16 bytes in front of a TLAS, which hold the address of its motion table.
+    std::uint64_t prefix = 0;
+    Allocation motionTable;
+    Allocation motionRecords;
+    Allocation unitBoxData;
+    std::shared_ptr<VulkanAccelerationStructure> unitBox;
+    std::map<std::pair<std::uint64_t, std::uint32_t>, std::shared_ptr<VulkanAccelerationStructure>> movingScenes;
 };
 
 enum class GroupKind : std::uint8_t { Raygen, Miss, Hit, Callable };

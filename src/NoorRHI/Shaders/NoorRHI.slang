@@ -299,7 +299,8 @@ public Ptr<T> operator+<T>(Ptr<T> pointer, uint count) {
     return Ptr<T>(uint64_t(noorrhi_pointer(pointer) + count));
 }
 public Ptr<T> operator-<T>(Ptr<T> pointer, uint count) {
-    return Ptr<T>(uint64_t(noorrhi_pointer(pointer) - count));
+    //! Pointer minus an unsigned count adds the count's 32-bit negation, so the offset is subtracted in 64 bits.
+    return Ptr<T>(uint64_t(noorrhi_pointer(pointer)) - uint64_t(count) * sizeof(T));
 }
 public __prefix T operator*<T>(Ptr<T> pointer) { return pointer[0]; }
 

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -8,6 +9,7 @@
 
 #include "NoorRHI/Device/Device.h"
 #include "NoorRHI/Pipelines/RayTracing.h"
+#include "NoorRHI/Shaders/RayTracingBuild.h"
 #include "NoorRHI/Vulkan/Vulkan.h"
 
 namespace NoorRHI {
@@ -166,6 +168,12 @@ std::expected<void, Error> buildShaderBindingTable(Backend::VulkanRayTracingPipe
     return {};
 }
 
+constexpr vk::DeviceSize prefixBytes = 256;
+constexpr vk::DeviceSize boxBytes = 6 * sizeof(float);
+//! The bytes of a deforming triangle at one key in the packed copy: its first corner and two edges as three float4.
+constexpr vk::DeviceSize packedBytes = 3 * 4 * sizeof(float);
+constexpr std::uint32_t buildGroupSize = 128;
+
 std::expected<std::shared_ptr<Backend::VulkanAccelerationStructure>, Error>
 createStructure(Backend::VulkanDevice& owner, const vk::AccelerationStructureTypeKHR type, const vk::BuildAccelerationStructureFlagsKHR flags,
                 std::vector<vk::AccelerationStructureGeometryKHR> geometries, std::vector<std::uint32_t> primitiveCounts) {
@@ -174,23 +182,25 @@ createStructure(Backend::VulkanDevice& owner, const vk::AccelerationStructureTyp
     const vk::AccelerationStructureBuildSizesInfoKHR sizes =
         owner.device->getAccelerationStructureBuildSizesKHR(vk::AccelerationStructureBuildTypeKHR::eDevice, sizeInfo, primitiveCounts);
     const bool updatable = static_cast<bool>(flags & vk::BuildAccelerationStructureFlagBitsKHR::eAllowUpdate);
+    const bool topLevel = type == vk::AccelerationStructureTypeKHR::eTopLevel;
+    const vk::DeviceSize front = topLevel ? prefixBytes : 0;
 
     auto result = std::make_shared<Backend::VulkanAccelerationStructure>();
     result->device = owner.shared_from_this();
-    result->topLevel = type == vk::AccelerationStructureTypeKHR::eTopLevel;
+    result->topLevel = topLevel;
     result->updatable = updatable;
     result->flags = flags;
     result->geometries = std::move(geometries);
     result->primitiveCounts = std::move(primitiveCounts);
     std::expected<Backend::Allocation, Error> storage =
         //! Acceleration structure storage offsets must be multiples of 256 bytes.
-        owner.allocate(sizes.accelerationStructureSize, Backend::MemoryKind::Device, 256);
+        owner.allocate(front + sizes.accelerationStructureSize, Backend::MemoryKind::Device, 256);
     if (!storage)
         return std::unexpected(std::move(storage.error()));
     result->storage = *storage;
-    std::expected<vk::AccelerationStructureKHR, Error> structure =
-        Backend::checkVulkan(owner.device->createAccelerationStructureKHR({{}, storage->buffer, storage->offset, sizes.accelerationStructureSize, type}),
-                             "vkCreateAccelerationStructureKHR");
+    std::expected<vk::AccelerationStructureKHR, Error> structure = Backend::checkVulkan(
+        owner.device->createAccelerationStructureKHR({{}, storage->buffer, storage->offset + front, sizes.accelerationStructureSize, type}),
+        "vkCreateAccelerationStructureKHR");
     if (!structure)
         return std::unexpected(std::move(structure.error()));
     result->structure = *structure;
@@ -201,6 +211,8 @@ createStructure(Backend::VulkanDevice& owner, const vk::AccelerationStructureTyp
         return std::unexpected(std::move(scratch.error()));
     result->scratch = *scratch;
     result->address = owner.device->getAccelerationStructureAddressKHR({result->structure});
+    if (topLevel)
+        result->prefix = storage->address + front - 16;
     return result;
 }
 
@@ -208,13 +220,43 @@ vk::AccelerationStructureGeometryKHR getInstanceGeometry(const vk::DeviceAddress
     return {vk::GeometryTypeKHR::eInstances, vk::AccelerationStructureGeometryInstancesDataKHR(vk::False, records)};
 }
 
+vk::AccelerationStructureGeometryKHR getBoxGeometry(const vk::DeviceAddress boxes) {
+    return {vk::GeometryTypeKHR::eAabbs, vk::AccelerationStructureGeometryAabbsDataKHR(boxes, boxBytes),
+            vk::GeometryFlagBitsKHR::eNoDuplicateAnyHitInvocation};
+}
+
 Backend::VulkanDevice& getVulkanDevice(Device& device) {
     return static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device));
 }
 
-std::span<const std::byte> getRecordBytes(const std::span<const InstanceRecord> records) {
-    static_assert(sizeof(InstanceRecord) == sizeof(vk::AccelerationStructureInstanceKHR));
-    return std::as_bytes(records);
+std::expected<void, Error> reserve(Backend::VulkanDevice& owner, Backend::Allocation& target, const std::size_t bytes) {
+    if (target.size >= bytes)
+        return {};
+    owner.retire([device = &owner, old = target] { device->release(old); });
+    target = {};
+    std::expected<Backend::Allocation, Error> allocated = owner.allocate(bytes, Backend::MemoryKind::Device, 16);
+    if (!allocated)
+        return std::unexpected(std::move(allocated.error()));
+    target = *allocated;
+    return {};
+}
+
+template <class Arguments>
+void dispatch(Backend::VulkanCommandList& list, const ComputePipeline& kernel, const std::uint32_t threads, const Arguments& arguments) {
+    list.dispatch(*Backend::Access::get(kernel), {(threads + buildGroupSize - 1) / buildGroupSize, 1, 1}, std::as_bytes(std::span(&arguments, 1)));
+}
+
+void writePrefix(Backend::VulkanCommandList& list, const std::uint64_t prefix, const std::uint64_t table) {
+    const std::array<std::uint64_t, 2> words{table, 0};
+    list.upload(prefix, std::as_bytes(std::span(words)));
+}
+
+bool place(Backend::VulkanCommandList& list, const std::span<const std::byte> bytes, std::uint64_t& address) {
+    std::expected<Backend::Placement, Error> placed = list.place(bytes);
+    if (!placed)
+        return list.check(false, placed.error().code, placed.error().message);
+    address = placed->address;
+    return true;
 }
 
 }
@@ -224,35 +266,172 @@ namespace Backend {
 VulkanAccelerationStructure::~VulkanAccelerationStructure() {
     if (!device)
         return;
-    device->retire([owner = device.get(), structure = this->structure, storage = this->storage, scratch = this->scratch] {
+    device->retire([owner = device.get(), structure = this->structure,
+                    memory = std::array{storage, scratch, boundsMemory, boxes, deformMemory, packed, motionTable, motionRecords, unitBoxData}] {
         owner->device->destroyAccelerationStructureKHR(structure);
-        owner->release(storage);
-        owner->release(scratch);
+        for (const Allocation& allocation : memory)
+            owner->release(allocation);
     });
 }
 
-std::expected<void, Error> Backend::VulkanAccelerationStructure::build(const vk::BuildAccelerationStructureModeKHR mode,
-                                                                       const std::span<const std::byte> records) {
+void VulkanAccelerationStructure::record(VulkanCommandList& list, const vk::BuildAccelerationStructureModeKHR mode) {
+    vk::AccelerationStructureBuildGeometryInfoKHR info(
+        topLevel ? vk::AccelerationStructureTypeKHR::eTopLevel : vk::AccelerationStructureTypeKHR::eBottomLevel, flags, mode);
+    info.setSrcAccelerationStructure(mode == vk::BuildAccelerationStructureModeKHR::eUpdate ? structure : vk::AccelerationStructureKHR{})
+        .setDstAccelerationStructure(structure)
+        .setGeometries(geometries)
+        .setScratchData(scratch.address);
+    std::vector<vk::AccelerationStructureBuildRangeInfoKHR> ranges;
+    ranges.reserve(primitiveCounts.size());
+    for (const std::uint32_t count : primitiveCounts)
+        ranges.emplace_back(count, 0, 0, 0);
+    const vk::AccelerationStructureBuildRangeInfoKHR* const rangePointer = ranges.data();
+    list.synchronize(vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR);
+    list.pool.commands.buildAccelerationStructuresKHR(info, rangePointer);
+}
+
+//! Every BLAS keeps its bounds, which a TLAS sweeps along the motion of an instance; a deforming BLAS also boxes each triangle over all keys.
+void VulkanAccelerationStructure::recordBoxes(VulkanCommandList& list) const {
+    const AtomicPtr<std::uint32_t> target(boundsMemory.address);
+    dispatch(list, kernels->resetMotionBounds, 1, RayTracingBuild::MotionBoxArguments{{}, {}, {}, target, 0, 0, 0, 0, {}});
+    std::uint64_t first = 0;
+    for (const TriangleGeometry& item : sources) {
+        const Ptr<float> itemBoxes = boxes.address != 0 ? Ptr<float>(boxes.address + first * boxBytes) : Ptr<float>{};
+        const Ptr<float4> itemPacked = packed.address != 0 ? Ptr<float4>(packed.address + first * item.keyCount * packedBytes) : Ptr<float4>{};
+        dispatch(list, kernels->gatherMotionBoxes, item.triangleCount,
+                 RayTracingBuild::MotionBoxArguments{item.positions.as<float>(), item.indices, itemBoxes, target,
+                                                     item.stride / static_cast<std::uint32_t>(sizeof(float)),
+                                                     item.keyStride / static_cast<std::uint32_t>(sizeof(float)), item.keyCount, item.triangleCount, itemPacked});
+        first += item.triangleCount;
+    }
+}
+
+std::expected<void, Error> VulkanAccelerationStructure::buildBottom(const vk::BuildAccelerationStructureModeKHR mode, const std::span<const uint4> deformWords) {
     std::expected<Token, Error> token = device->execute([&](VulkanCommandList& list) {
-        if (!records.empty()) {
-            std::expected<Placement, Error> placed = list.place(records);
-            if (!placed)
-                return static_cast<void>(list.check(false, placed.error().code, placed.error().message));
-            geometries.front().geometry.instances.data.deviceAddress = placed->address;
+        if (!deformWords.empty())
+            list.upload(deformMemory.address, std::as_bytes(deformWords));
+        recordBoxes(list);
+        record(list, mode);
+    });
+    if (!token)
+        return std::unexpected(std::move(token.error()));
+    return {};
+}
+
+std::expected<void, Error> VulkanAccelerationStructure::buildTop(const vk::BuildAccelerationStructureModeKHR mode, const std::uint64_t records) {
+    geometries.front().geometry.instances.data.deviceAddress = records;
+    std::expected<Token, Error> token = device->execute([&](VulkanCommandList& list) {
+        writePrefix(list, prefix, 0);
+        record(list, mode);
+    });
+    if (!token)
+        return std::unexpected(std::move(token.error()));
+    return {};
+}
+
+std::expected<void, Error> VulkanAccelerationStructure::openUnitBox() {
+    if (unitBox)
+        return {};
+    std::expected<Allocation, Error> data = device->allocate(boxBytes, MemoryKind::Device, 16);
+    if (!data)
+        return std::unexpected(std::move(data.error()));
+    unitBoxData = *data;
+    std::expected<std::shared_ptr<VulkanAccelerationStructure>, Error> box =
+        createStructure(*device, vk::AccelerationStructureTypeKHR::eBottomLevel, vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace,
+                        {getBoxGeometry(unitBoxData.address)}, {1});
+    if (!box)
+        return std::unexpected(std::move(box.error()));
+    std::expected<Token, Error> token = device->execute([&](VulkanCommandList& list) {
+        const std::array<float, 6> unit{0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+        list.upload(unitBoxData.address, std::as_bytes(std::span(unit)));
+        (*box)->record(list, vk::BuildAccelerationStructureModeKHR::eBuild);
+    });
+    if (!token)
+        return std::unexpected(std::move(token.error()));
+    unitBox = std::move(*box);
+    return {};
+}
+
+//! An instance that moves becomes the unit box, which a kernel scales onto its swept bounds, and a query traces the one-instance TLAS of its BLAS inside.
+std::expected<void, Error> VulkanAccelerationStructure::buildTop(const vk::BuildAccelerationStructureModeKHR mode, const std::span<const InstanceRecord> source,
+                                                                 const MotionRecords& motion) {
+    if (motion.instances.empty()) {
+        movingScenes.clear();
+        std::expected<Token, Error> token = device->execute([&](VulkanCommandList& list) {
+            std::uint64_t records = 0;
+            if (!place(list, std::as_bytes(source), records))
+                return;
+            geometries.front().geometry.instances.data.deviceAddress = records;
+            writePrefix(list, prefix, 0);
+            record(list, mode);
+        });
+        if (!token)
+            return std::unexpected(std::move(token.error()));
+        return {};
+    }
+    if (std::expected<void, Error> opened = openUnitBox(); !opened)
+        return opened;
+    std::vector<InstanceRecord> records(source.begin(), source.end());
+    std::vector<uint4> table = motion.table;
+    std::vector<uint4> entries;
+    std::vector<std::pair<VulkanAccelerationStructure*, InstanceRecord>> scenes;
+    std::map<std::pair<std::uint64_t, std::uint32_t>, std::shared_ptr<VulkanAccelerationStructure>> previous = std::move(movingScenes);
+    movingScenes.clear();
+    for (std::uint32_t index = 0; index < motion.instances.size(); ++index) {
+        const uint4& info = table[index * 2];
+        if (info.y == 0)
+            continue;
+        const auto& blas = static_cast<const VulkanAccelerationStructure&>(*motion.structures[index]);
+        const std::pair key{blas.address, info.z};
+        auto found = movingScenes.find(key);
+        if (found == movingScenes.end()) {
+            std::shared_ptr<VulkanAccelerationStructure> scene;
+            if (const auto kept = previous.find(key); kept != previous.end()) {
+                scene = kept->second;
+            } else {
+                std::expected<std::shared_ptr<VulkanAccelerationStructure>, Error> created =
+                    createStructure(*device, vk::AccelerationStructureTypeKHR::eTopLevel, vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace,
+                                    {getInstanceGeometry(0)}, {1});
+                if (!created)
+                    return std::unexpected(std::move(created.error()));
+                scene = std::move(*created);
+            }
+            InstanceRecord inner{{1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f}, 0xffu << 24, info.z << 24, blas.address};
+            scenes.emplace_back(scene.get(), inner);
+            found = movingScenes.emplace(key, std::move(scene)).first;
         }
-        vk::AccelerationStructureBuildGeometryInfoKHR info(
-            topLevel ? vk::AccelerationStructureTypeKHR::eTopLevel : vk::AccelerationStructureTypeKHR::eBottomLevel, flags, mode);
-        info.setSrcAccelerationStructure(mode == vk::BuildAccelerationStructureModeKHR::eUpdate ? structure : vk::AccelerationStructureKHR{})
-            .setDstAccelerationStructure(structure)
-            .setGeometries(geometries)
-            .setScratchData(scratch.address);
-        std::vector<vk::AccelerationStructureBuildRangeInfoKHR> ranges;
-        ranges.reserve(primitiveCounts.size());
-        for (const std::uint32_t count : primitiveCounts)
-            ranges.emplace_back(count, 0, 0, 0);
-        const vk::AccelerationStructureBuildRangeInfoKHR* const rangePointer = ranges.data();
-        list.synchronize(vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR);
-        list.pool.commands.buildAccelerationStructuresKHR(info, rangePointer);
+        table[index * 2 + 1].x = static_cast<std::uint32_t>(found->second->address);
+        table[index * 2 + 1].y = static_cast<std::uint32_t>(found->second->address >> 32);
+        entries.push_back({motion.instances[index], index, static_cast<std::uint32_t>(blas.bounds), static_cast<std::uint32_t>(blas.bounds >> 32)});
+        InstanceRecord& wrapper = records[motion.instances[index]];
+        wrapper.blasAddress = unitBox->address;
+        wrapper.shaderBindingTableOffsetAndFlags = (wrapper.shaderBindingTableOffsetAndFlags & 0xff000000u) | index;
+    }
+    if (std::expected<void, Error> reserved = reserve(*device, motionTable, table.size() * sizeof(uint4)); !reserved)
+        return reserved;
+    if (std::expected<void, Error> reserved = reserve(*device, motionRecords, records.size() * sizeof(InstanceRecord)); !reserved)
+        return reserved;
+    std::expected<Token, Error> token = device->execute([&](VulkanCommandList& list) {
+        for (auto& [scene, inner] : scenes) {
+            std::uint64_t address = 0;
+            if (!place(list, std::as_bytes(std::span(&inner, 1)), address))
+                return;
+            scene->geometries.front().geometry.instances.data.deviceAddress = address;
+            scene->record(list, vk::BuildAccelerationStructureModeKHR::eBuild);
+        }
+        list.upload(motionTable.address, std::as_bytes(std::span(table)));
+        list.upload(motionRecords.address, std::as_bytes(std::span(records)));
+        if (!entries.empty()) {
+            std::uint64_t entryAddress = 0;
+            if (!place(list, std::as_bytes(std::span(entries)), entryAddress))
+                return;
+            dispatch(list, kernels->placeMotionInstances, static_cast<std::uint32_t>(entries.size()),
+                     RayTracingBuild::MotionInstanceArguments{Ptr<uint4>(motionRecords.address), Ptr<uint4>(motionTable.address), Ptr<uint4>(entryAddress),
+                                                              static_cast<std::uint32_t>(entries.size()), 0});
+        }
+        geometries.front().geometry.instances.data.deviceAddress = motionRecords.address;
+        writePrefix(list, prefix, motionTable.address);
+        record(list, mode);
     });
     if (!token)
         return std::unexpected(std::move(token.error()));
@@ -262,15 +441,15 @@ std::expected<void, Error> Backend::VulkanAccelerationStructure::build(const vk:
 std::expected<void, Error> Backend::VulkanAccelerationStructure::refit() {
     if (topLevel || !updatable)
         return fail(ErrorCode::InvalidState, "refit needs a BLAS built with BuildMode::Dynamic");
-    return build(vk::BuildAccelerationStructureModeKHR::eUpdate, {});
+    return buildBottom(vk::BuildAccelerationStructureModeKHR::eUpdate, {});
 }
 
-std::expected<void, Error> Backend::VulkanAccelerationStructure::update(const std::span<const InstanceRecord> records) {
+std::expected<void, Error> Backend::VulkanAccelerationStructure::update(const std::span<const InstanceRecord> records, const MotionRecords& motion) {
     if (!topLevel)
         return fail(ErrorCode::InvalidState, "update needs a TLAS");
     if (records.size() != primitiveCounts.front())
         return fail(ErrorCode::InvalidArgument, "a TLAS update cannot change the instance count");
-    return build(vk::BuildAccelerationStructureModeKHR::eUpdate, getRecordBytes(records));
+    return buildTop(vk::BuildAccelerationStructureModeKHR::eUpdate, records, motion);
 }
 
 std::expected<void, Error> Backend::VulkanAccelerationStructure::update(const Ptr<InstanceRecord> records, const std::uint32_t count) {
@@ -278,8 +457,7 @@ std::expected<void, Error> Backend::VulkanAccelerationStructure::update(const Pt
         return fail(ErrorCode::InvalidState, "update needs a TLAS");
     if (count != primitiveCounts.front())
         return fail(ErrorCode::InvalidArgument, "a TLAS update cannot change the instance count");
-    geometries.front().geometry.instances.data.deviceAddress = records.getAddress();
-    return build(vk::BuildAccelerationStructureModeKHR::eUpdate, {});
+    return buildTop(vk::BuildAccelerationStructureModeKHR::eUpdate, records.getAddress());
 }
 
 VulkanRayTracingLibrary::~VulkanRayTracingLibrary() {
@@ -318,21 +496,54 @@ RayTracingPipelineResult VulkanRayTracingPipeline::relink(const std::span<const 
 
 AccelerationStructureResult buildHardwareBlas(NoorRHI::Device& device, const std::span<const TriangleGeometry> geometry, const BuildMode mode) {
     VulkanDevice& owner = getVulkanDevice(device);
+    std::expected<std::shared_ptr<const SoftwareBuildKernels>, Error> kernels = getBuildKernels(device);
+    if (!kernels)
+        return std::unexpected(std::move(kernels.error()));
+    std::vector<uint4> deformWords = makeDeformTable(geometry);
+    Allocation boxes;
+    Allocation packed;
+    if (!deformWords.empty()) {
+        std::uint64_t triangles = 0;
+        for (std::size_t index = 0; index < geometry.size(); ++index) {
+            deformWords[2 + index * 2].w = static_cast<std::uint32_t>(triangles);
+            triangles += geometry[index].triangleCount;
+        }
+        std::expected<Allocation, Error> allocated = owner.allocate(triangles * boxBytes, MemoryKind::Device, 16);
+        if (!allocated)
+            return std::unexpected(std::move(allocated.error()));
+        boxes = *allocated;
+        allocated = owner.allocate(triangles * geometry.front().keyCount * packedBytes, MemoryKind::Device, 16);
+        if (!allocated) {
+            owner.release(boxes);
+            return std::unexpected(std::move(allocated.error()));
+        }
+        packed = *allocated;
+        deformWords[0].z = static_cast<std::uint32_t>(packed.address);
+        deformWords[0].w = static_cast<std::uint32_t>(packed.address >> 32);
+    }
     std::vector<vk::AccelerationStructureGeometryKHR> geometries;
     std::vector<std::uint32_t> primitiveCounts;
     geometries.reserve(geometry.size());
     primitiveCounts.reserve(geometry.size());
+    std::uint64_t first = 0;
     for (const TriangleGeometry& item : geometry) {
+        primitiveCounts.push_back(item.triangleCount);
+        if (boxes.address != 0) {
+            geometries.push_back(getBoxGeometry(boxes.address + first * boxBytes));
+            first += item.triangleCount;
+            continue;
+        }
         const std::optional<BufferRange> positions = owner.findBuffer(item.positions.getAddress());
-        if (!positions || positions->size < item.stride)
+        if (!positions || positions->size < item.stride) {
+            owner.release(boxes);
             return fail(ErrorCode::InvalidArgument, "the BLAS positions must be inside a buffer of this device and hold at least one vertex");
+        }
         const std::uint64_t vertexCount = std::min<std::uint64_t>(positions->size / item.stride, std::numeric_limits<std::uint32_t>::max());
         const vk::AccelerationStructureGeometryTrianglesDataKHR triangles(vk::Format::eR32G32B32Sfloat, item.positions.getAddress(), item.stride,
                                                                           static_cast<std::uint32_t>(vertexCount - 1), vk::IndexType::eUint32,
                                                                           item.indices.getAddress());
         geometries.emplace_back(vk::GeometryTypeKHR::eTriangles, triangles,
                                 item.opaque ? vk::GeometryFlagBitsKHR::eOpaque : vk::GeometryFlagsKHR{});
-        primitiveCounts.push_back(item.triangleCount);
     }
 
     const vk::BuildAccelerationStructureFlagsKHR flags =
@@ -340,24 +551,48 @@ AccelerationStructureResult buildHardwareBlas(NoorRHI::Device& device, const std
                                    : vk::BuildAccelerationStructureFlagsKHR(vk::BuildAccelerationStructureFlagBitsKHR::ePreferFastTrace);
     std::expected<std::shared_ptr<VulkanAccelerationStructure>, Error> result =
         createStructure(owner, vk::AccelerationStructureTypeKHR::eBottomLevel, flags, std::move(geometries), std::move(primitiveCounts));
-    if (!result)
+    if (!result) {
+        owner.release(boxes);
+        owner.release(packed);
         return std::unexpected(std::move(result.error()));
-    if (std::expected<void, Error> built = (*result)->build(vk::BuildAccelerationStructureModeKHR::eBuild, {}); !built)
+    }
+    VulkanAccelerationStructure& structure = **result;
+    structure.kernels = std::move(*kernels);
+    structure.sources.assign(geometry.begin(), geometry.end());
+    structure.boxes = boxes;
+    structure.packed = packed;
+    std::expected<Allocation, Error> bounds = owner.allocate(8 * sizeof(std::uint32_t), MemoryKind::Device, 16);
+    if (!bounds)
+        return std::unexpected(std::move(bounds.error()));
+    structure.boundsMemory = *bounds;
+    structure.bounds = bounds->address;
+    if (!deformWords.empty()) {
+        std::expected<Allocation, Error> deform = owner.allocate(deformWords.size() * sizeof(uint4), MemoryKind::Device, 16);
+        if (!deform)
+            return std::unexpected(std::move(deform.error()));
+        structure.deformMemory = *deform;
+        structure.deformTable = deform->address;
+    }
+    if (std::expected<void, Error> built = structure.buildBottom(vk::BuildAccelerationStructureModeKHR::eBuild, deformWords); !built)
         return std::unexpected(std::move(built.error()));
-    if (!(*result)->updatable) {
-        owner.retire([device = &owner, scratch = (*result)->scratch] { device->release(scratch); });
-        (*result)->scratch = {};
+    if (!structure.updatable) {
+        owner.retire([device = &owner, scratch = structure.scratch] { device->release(scratch); });
+        structure.scratch = {};
     }
     return std::move(*result);
 }
 
-AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, const std::span<const InstanceRecord> records) {
+AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, const std::span<const InstanceRecord> records, const MotionRecords& motion) {
+    std::expected<std::shared_ptr<const SoftwareBuildKernels>, Error> kernels = getBuildKernels(device);
+    if (!kernels)
+        return std::unexpected(std::move(kernels.error()));
     std::expected<std::shared_ptr<VulkanAccelerationStructure>, Error> result =
         createStructure(getVulkanDevice(device), vk::AccelerationStructureTypeKHR::eTopLevel, topLevelFlags, {getInstanceGeometry(0)},
                         {static_cast<std::uint32_t>(records.size())});
     if (!result)
         return std::unexpected(std::move(result.error()));
-    if (std::expected<void, Error> built = (*result)->build(vk::BuildAccelerationStructureModeKHR::eBuild, getRecordBytes(records)); !built)
+    (*result)->kernels = std::move(*kernels);
+    if (std::expected<void, Error> built = (*result)->buildTop(vk::BuildAccelerationStructureModeKHR::eBuild, records, motion); !built)
         return std::unexpected(std::move(built.error()));
     return std::move(*result);
 }
@@ -367,7 +602,7 @@ AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, const Ptr
         getVulkanDevice(device), vk::AccelerationStructureTypeKHR::eTopLevel, topLevelFlags, {getInstanceGeometry(records.getAddress())}, {count});
     if (!result)
         return std::unexpected(std::move(result.error()));
-    if (std::expected<void, Error> built = (*result)->build(vk::BuildAccelerationStructureModeKHR::eBuild, {}); !built)
+    if (std::expected<void, Error> built = (*result)->buildTop(vk::BuildAccelerationStructureModeKHR::eBuild, records.getAddress()); !built)
         return std::unexpected(std::move(built.error()));
     return std::move(*result);
 }

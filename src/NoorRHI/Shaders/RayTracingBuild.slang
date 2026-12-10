@@ -50,8 +50,12 @@ void storeBox(Ptr<float4> boxes, uint index, float3 low, float3 high) {
 void reduceCenters(uint thread, float3 low, float3 high, AtomicPtr<uint> bounds) {
     const bool empty = isEmpty(low, high);
     const float3 center = (low + high) * 0.5;
-    reduceLow[thread] = empty ? float3(emptyLow) : center;
-    reduceHigh[thread] = empty ? float3(emptyHigh) : center;
+    reduceBoxes(thread, empty ? float3(emptyLow) : center, empty ? float3(emptyHigh) : center, bounds);
+}
+
+void reduceBoxes(uint thread, float3 low, float3 high, AtomicPtr<uint> bounds) {
+    reduceLow[thread] = low;
+    reduceHigh[thread] = high;
     GroupMemoryBarrierWithGroupSync();
     for (uint stride = groupSize / 2; stride > 0; stride >>= 1) {
         if (thread < stride) {
@@ -88,21 +92,146 @@ void gatherTriangles(uint3 id : SV_DispatchThreadID, uint thread : SV_GroupIndex
     float3 high = float3(emptyHigh);
     if (id.x < arguments.count) {
         float3 corners[3];
+        float3 keyLow = float3(emptyLow);
+        float3 keyHigh = float3(emptyHigh);
         for (uint corner = 0; corner < 3; ++corner) {
             const uint vertex = arguments.indices[id.x * 3 + corner] * arguments.stride;
             corners[corner] = float3(arguments.positions[vertex], arguments.positions[vertex + 1], arguments.positions[vertex + 2]);
+            for (uint key = 1; key < arguments.keyCount; ++key) {
+                const uint moved = vertex + key * arguments.keyStride;
+                const float3 position = float3(arguments.positions[moved], arguments.positions[moved + 1], arguments.positions[moved + 2]);
+                keyLow = min(keyLow, position);
+                keyHigh = max(keyHigh, position);
+            }
         }
         const uint primitive = arguments.first + id.x;
         const Ptr<uint4> output = arguments.triangles + primitive * 3;
         output[0] = uint4(asuint(corners[0]), id.x);
         output[1] = uint4(asuint(corners[1] - corners[0]), arguments.geometryIndex);
         output[2] = uint4(asuint(corners[2] - corners[0]), arguments.opaque);
-        low = min(corners[0], min(corners[1], corners[2]));
-        high = max(corners[0], max(corners[1], corners[2]));
+        low = min(keyLow, min(corners[0], min(corners[1], corners[2])));
+        high = max(keyHigh, max(corners[0], max(corners[1], corners[2])));
         sanitize(low, high);
         storeBox(arguments.boxes, primitive, low, high);
     }
     reduceCenters(thread, low, high, arguments.bounds);
+}
+
+Ptr<MotionKey> getKeys(Ptr<uint4> words) {
+    Ptr<MotionKey> keys;
+    keys.low = words.low;
+    keys.high = words.high;
+    return keys;
+}
+
+float3x3 getUpper(MotionKey key) {
+    return float3x3(key.scale.x, key.scale.y, key.scale.z, 0.0, key.scale.w, key.shear.x, 0.0, 0.0, key.shear.y);
+}
+
+//! Samples each key pair at steps of at most pi/32 of rotation; between samples a point leaves the chord by at most 2 r sin(step / 4).
+void sweepBox(Ptr<MotionKey> keys, uint count, float3 boxLow, float3 boxHigh, out float3 low, out float3 high) {
+    low = float3(emptyLow);
+    high = float3(emptyHigh);
+    const float3 center = (boxLow + boxHigh) * 0.5;
+    const float3 extent = (boxHigh - boxLow) * 0.5;
+    for (uint segment = 0; segment + 1 < count; ++segment) {
+        const MotionKey a = keys[segment];
+        const MotionKey b = keys[segment + 1];
+        const float angle = 2.0 * acos(min(abs(dot(a.rotation, b.rotation)), 1.0));
+        const uint steps = clamp(uint(ceil(angle * 32.0 / 3.14159265)), 1u, 32u);
+        float radius = 0.0;
+        for (uint corner = 0; corner < 8; ++corner) {
+            const float3 point = select((uint3(corner) & uint3(1, 2, 4)) != 0, boxHigh, boxLow);
+            radius = max(radius, max(length(mul(getUpper(a), point)), length(mul(getUpper(b), point))));
+        }
+        const float pad = 2.0 * radius * sin(angle / float(steps) * 0.25) * 1.001;
+        for (uint step = 0; step <= steps; ++step) {
+            const float time = (float(segment) + float(step) / float(steps)) / float(count - 1);
+            const float3x4 transform = interpolateMotion(keys, count, time);
+            const float3x3 linear = float3x3(transform[0].xyz, transform[1].xyz, transform[2].xyz);
+            const float3 moved = mul(transform, float4(center, 1.0));
+            const float3 reach = mul(abs(linear), extent) + pad;
+            low = min(low, moved - reach);
+            high = max(high, moved + reach);
+        }
+    }
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void resetMotionBounds() {
+    const RayTracingBuild::MotionBoxArguments arguments = rootArguments<RayTracingBuild::MotionBoxArguments>();
+    for (uint axis = 0; axis < 3; ++axis) {
+        atomicStore(arguments.bounds + axis, orderFloat(emptyLow));
+        atomicStore(arguments.bounds + 3 + axis, orderFloat(emptyHigh));
+    }
+}
+
+//! Each box covers its triangle at every key, so it covers the triangle between keys too; a box with low above high is inactive.
+[shader("compute")]
+[numthreads(groupSize, 1, 1)]
+void gatherMotionBoxes(uint3 id : SV_DispatchThreadID, uint thread : SV_GroupIndex) {
+    const RayTracingBuild::MotionBoxArguments arguments = rootArguments<RayTracingBuild::MotionBoxArguments>();
+    float3 low = float3(emptyLow);
+    float3 high = float3(emptyHigh);
+    if (id.x < arguments.count) {
+        uint vertices[3];
+        for (uint corner = 0; corner < 3; ++corner)
+            vertices[corner] = arguments.indices[id.x * 3 + corner] * arguments.stride;
+        for (uint key = 0; key < arguments.keyCount; ++key) {
+            float3 corners[3];
+            for (uint corner = 0; corner < 3; ++corner) {
+                const uint word = vertices[corner] + key * arguments.keyStride;
+                corners[corner] = float3(arguments.positions[word], arguments.positions[word + 1], arguments.positions[word + 2]);
+                low = min(low, corners[corner]);
+                high = max(high, corners[corner]);
+            }
+            if (isNull(arguments.packed))
+                continue;
+            const float3 edge1 = corners[1] - corners[0];
+            const float3 edge2 = corners[2] - corners[0];
+            const Ptr<float4> packed = arguments.packed + (id.x * arguments.keyCount + key) * 3;
+            packed[0] = float4(corners[0], edge1.x);
+            packed[1] = float4(edge1.yz, edge2.xy);
+            packed[2] = float4(edge2.z, 0.0, 0.0, 0.0);
+        }
+        sanitize(low, high);
+        if (!isNull(arguments.boxes)) {
+            const Ptr<float> box = arguments.boxes + id.x * 6;
+            box[0] = low.x;
+            box[1] = low.y;
+            box[2] = low.z;
+            box[3] = high.x;
+            box[4] = high.y;
+            box[5] = high.z;
+        }
+    }
+    reduceBoxes(thread, low, high, arguments.bounds);
+}
+
+//! A moving instance becomes the unit box scaled onto its swept bounds.
+[shader("compute")]
+[numthreads(groupSize, 1, 1)]
+void placeMotionInstances(uint3 id : SV_DispatchThreadID) {
+    const RayTracingBuild::MotionInstanceArguments arguments = rootArguments<RayTracingBuild::MotionInstanceArguments>();
+    if (id.x >= arguments.count)
+        return;
+    const uint4 entry = arguments.entries[id.x];
+    const uint4 info = arguments.table[entry.y * 2];
+    Ptr<uint> bounds;
+    bounds.low = entry.z;
+    bounds.high = entry.w;
+    const float3 boxLow = float3(unorderFloat(bounds[0]), unorderFloat(bounds[1]), unorderFloat(bounds[2]));
+    const float3 boxHigh = float3(unorderFloat(bounds[3]), unorderFloat(bounds[4]), unorderFloat(bounds[5]));
+    float3 low = float3(0.0);
+    float3 high = float3(0.0);
+    if (!isEmpty(boxLow, boxHigh))
+        sweepBox(getKeys(arguments.table + info.x), info.y, boxLow, boxHigh, low, high);
+    const float3 size = max(high - low, max(abs(low), abs(high)) * 1e-6 + 1e-30);
+    const Ptr<uint4> record = arguments.records + entry.x * 4;
+    record[0] = asuint(float4(size.x, 0.0, 0.0, low.x));
+    record[1] = asuint(float4(0.0, size.y, 0.0, low.y));
+    record[2] = asuint(float4(0.0, 0.0, size.z, low.z));
 }
 
 [shader("compute")]
@@ -140,7 +269,12 @@ void prepareInstances(uint3 id : SV_DispatchThreadID, uint thread : SV_GroupInde
             header.high = info.w;
             const float3 boxLow = header[1].xyz;
             const float3 boxHigh = header[2].xyz;
-            if (!isEmpty(boxLow, boxHigh)) {
+            const bool moving = ((info.y >> 24) & RayTracingBuild::instanceMotion) != 0;
+            const uint4 motionInfo = moving ? arguments.motion[(info.y & 0x00ffffffu) * 2] : uint4(0);
+            if (!isEmpty(boxLow, boxHigh) && motionInfo.y != 0) {
+                sweepBox(getKeys(arguments.motion + motionInfo.x), motionInfo.y, boxLow, boxHigh, low, high);
+                sanitize(low, high);
+            } else if (!isEmpty(boxLow, boxHigh)) {
                 const float3 center = mul(linear, (boxLow + boxHigh) * 0.5) + translation;
                 const float3 extent = mul(abs(linear), (boxHigh - boxLow) * 0.5);
                 low = center - extent;
@@ -354,7 +488,7 @@ void writeNodes(uint3 id : SV_DispatchThreadID) {
         arguments.storage[0] = uint4(max(arguments.count, 2u) - 1, arguments.count, arguments.primitiveOffset * 16, 0);
         arguments.storage[1] = asuint(float4(arguments.tree[2].xyz, 0.0));
         arguments.storage[2] = asuint(float4(arguments.tree[3].xyz, 0.0));
-        arguments.storage[3] = uint4(0);
+        arguments.storage[3] = uint4(arguments.motion.low, arguments.motion.high, 0, 0);
     }
     if (arguments.count == 1) {
         if (id.x != 0)

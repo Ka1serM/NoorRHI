@@ -105,37 +105,13 @@ struct BuildLayout {
 
 }
 
-struct Backend::SoftwareBuildKernels {
-    NoorRHI::ComputePipeline resetBounds;
-    NoorRHI::ComputePipeline gatherTriangles;
-    NoorRHI::ComputePipeline prepareInstances;
-    NoorRHI::ComputePipeline computeMortonCodes;
-    NoorRHI::ComputePipeline countDigits;
-    NoorRHI::ComputePipeline scanDigitCounts;
-    NoorRHI::ComputePipeline scatterDigits;
-    NoorRHI::ComputePipeline placeLeaves;
-    NoorRHI::ComputePipeline reduceTreeLevel;
-    NoorRHI::ComputePipeline writeNodes;
-    NoorRHI::ComputePipeline beginClusters;
-    NoorRHI::ComputePipeline findNeighbors;
-    NoorRHI::ComputePipeline mergeClusters;
-    NoorRHI::ComputePipeline scanClusters;
-    NoorRHI::ComputePipeline compactClusters;
-    NoorRHI::ComputePipeline finishClusters;
-    NoorRHI::ComputePipeline beginCollapse;
-    NoorRHI::ComputePipeline collapseNodes;
-    NoorRHI::ComputePipeline prepareCollapse;
-};
-
-namespace {
-
-std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> getBuildKernels(Device& device) {
+std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> Backend::getBuildKernels(NoorRHI::Device& device) {
     Backend::Device& owner = *Backend::Access::get(device);
     std::lock_guard lock(owner.softwareBuildMutex);
     if (std::shared_ptr<const Backend::SoftwareBuildKernels> existing = owner.softwareBuildKernels.lock())
         return existing;
     auto kernels = std::make_shared<Backend::SoftwareBuildKernels>();
-    const std::array<std::pair<ComputePipeline Backend::SoftwareBuildKernels::*, const Shader*>, 19> shaders{{
+    const std::array<std::pair<NoorRHI::ComputePipeline Backend::SoftwareBuildKernels::*, const Shader*>, 22> shaders{{
         {&Backend::SoftwareBuildKernels::resetBounds, &RayTracingBuild::resetBounds},
         {&Backend::SoftwareBuildKernels::gatherTriangles, &RayTracingBuild::gatherTriangles},
         {&Backend::SoftwareBuildKernels::prepareInstances, &RayTracingBuild::prepareInstances},
@@ -155,6 +131,9 @@ std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> getBu
         {&Backend::SoftwareBuildKernels::beginCollapse, &RayTracingBuild::beginCollapse},
         {&Backend::SoftwareBuildKernels::collapseNodes, &RayTracingBuild::collapseNodes},
         {&Backend::SoftwareBuildKernels::prepareCollapse, &RayTracingBuild::prepareCollapse},
+        {&Backend::SoftwareBuildKernels::resetMotionBounds, &RayTracingBuild::resetMotionBounds},
+        {&Backend::SoftwareBuildKernels::gatherMotionBoxes, &RayTracingBuild::gatherMotionBoxes},
+        {&Backend::SoftwareBuildKernels::placeMotionInstances, &RayTracingBuild::placeMotionInstances},
     }};
     for (const auto& [member, shader] : shaders)
         if (std::expected<void, Error> opened = ((*kernels).*member).open(device, *shader); !opened)
@@ -162,6 +141,8 @@ std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> getBu
     owner.softwareBuildKernels = kernels;
     return kernels;
 }
+
+namespace {
 
 class BuildRecorder {
 public:
@@ -195,12 +176,12 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
         return recorder.submit(device);
     }
 
-    std::expected<void, Error> update(const std::span<const InstanceRecord> records) override {
+    std::expected<void, Error> update(const std::span<const InstanceRecord> records, const Backend::MotionRecords& motion) override {
         if (!layout.topLevel)
             return fail(ErrorCode::InvalidState, "update needs a TLAS");
         if (records.size() != layout.count)
             return fail(ErrorCode::InvalidArgument, "a TLAS update cannot change the instance count");
-        return buildTop(records);
+        return buildTop(records, motion);
     }
 
     std::expected<void, Error> update(const Ptr<InstanceRecord> records, const std::uint32_t count) override {
@@ -208,6 +189,7 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
             return fail(ErrorCode::InvalidState, "update needs a TLAS");
         if (count != layout.count)
             return fail(ErrorCode::InvalidArgument, "a TLAS update cannot change the instance count");
+        motionTable = {};
         return buildTop(records);
     }
 
@@ -216,7 +198,7 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
         layout = buildLayout;
         if (layout.count == 0 || layout.count > maxPrimitives)
             return fail(ErrorCode::InvalidArgument, "a software acceleration structure holds between 1 and 2^22 primitives");
-        std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> built = getBuildKernels(device);
+        std::expected<std::shared_ptr<const Backend::SoftwareBuildKernels>, Error> built = Backend::getBuildKernels(device);
         if (!built)
             return std::unexpected(std::move(built.error()));
         kernels = std::move(*built);
@@ -254,7 +236,7 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
                 0,
                 layout.blockCount,
                 0,
-                0};
+                motionTable ? motionTable.getPtr() : Ptr<NoorRHI::uint4>{}};
     }
 
     RayTracingBuild::ClusterArguments getClusterArguments(const std::uint32_t round) const {
@@ -290,7 +272,8 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
             recorder.dispatch(kernels->gatherTriangles, item.triangleCount,
                               RayTracingBuild::GatherArguments{item.positions.as<float>(), item.indices, arguments.source, arguments.leafBoxes,
                                                                arguments.bounds, item.stride / static_cast<std::uint32_t>(sizeof(float)), item.triangleCount,
-                                                               first, index, item.opaque ? 1u : 0u});
+                                                               first, index, item.opaque ? 1u : 0u, item.keyCount,
+                                                               item.keyStride / static_cast<std::uint32_t>(sizeof(float)), 0});
             first += item.triangleCount;
         }
     }
@@ -348,10 +331,19 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
         return recorder.submit(device);
     }
 
-    std::expected<void, Error> buildTop(const std::span<const InstanceRecord> records) {
+    std::expected<void, Error> buildTop(const std::span<const InstanceRecord> records, const Backend::MotionRecords& motion) {
         std::vector<Word> words(records.size() * recordWords);
         std::memcpy(words.data(), records.data(), records.size_bytes());
+        for (const std::uint32_t instance : motion.instances)
+            words[instance * recordWords + 3].values[1] |= RayTracingBuild::instanceMotion << 24;
+        if (motion.table.empty())
+            motionTable = {};
+        else if (motionTable.getSize() != motion.table.size())
+            if (std::expected<void, Error> opened = motionTable.open(device, motion.table.size()); !opened)
+                return opened;
         BuildRecorder recorder(device);
+        if (!motion.table.empty())
+            recorder.getList().upload(motionTable, std::span<const NoorRHI::uint4>(motion.table));
         recorder.getList().upload(scratch, std::span<const Word>(words));
         recordTop(recorder, getArguments());
         return recorder.submit(device);
@@ -377,6 +369,8 @@ struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
     Buffer<Word> storage;
     Buffer<Word> scratch;
     Buffer<Atomic<std::uint32_t>> bounds;
+    Buffer<NoorRHI::uint4> motionTable;
+    Buffer<NoorRHI::uint4> deform;
     BuildLayout layout;
     std::vector<TriangleGeometry> geometry;
     BuildMode mode = BuildMode::Static;
@@ -516,6 +510,13 @@ AccelerationStructureResult buildSoftwareBlas(NoorRHI::Device& device, const std
     result->geometry.assign(geometry.begin(), geometry.end());
     if (std::expected<void, Error> opened = result->open(device, BuildLayout(static_cast<std::uint32_t>(count), false)); !opened)
         return std::unexpected(std::move(opened.error()));
+    if (const std::vector<NoorRHI::uint4> table = Backend::makeDeformTable(geometry); !table.empty()) {
+        if (std::expected<void, Error> opened = result->deform.open(device, table.size()); !opened)
+            return std::unexpected(std::move(opened.error()));
+        if (std::expected<void, Error> uploaded = result->deform.upload(table); !uploaded)
+            return std::unexpected(std::move(uploaded.error()));
+        result->deformTable = result->deform.getPtr().getAddress();
+    }
     if (std::expected<void, Error> built = result->buildBottom(); !built)
         return std::unexpected(std::move(built.error()));
     if (mode == BuildMode::Static)
@@ -523,11 +524,11 @@ AccelerationStructureResult buildSoftwareBlas(NoorRHI::Device& device, const std
     return result;
 }
 
-AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, const std::span<const InstanceRecord> records) {
+AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, const std::span<const InstanceRecord> records, const MotionRecords& motion) {
     std::expected<std::shared_ptr<SoftwareAccelerationStructure>, Error> result = openTopLevel(device, static_cast<std::uint32_t>(records.size()));
     if (!result)
         return std::unexpected(std::move(result.error()));
-    if (std::expected<void, Error> built = (*result)->buildTop(records); !built)
+    if (std::expected<void, Error> built = (*result)->buildTop(records, motion); !built)
         return std::unexpected(std::move(built.error()));
     return std::move(*result);
 }

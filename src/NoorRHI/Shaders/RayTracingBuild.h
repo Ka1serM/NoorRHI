@@ -17,7 +17,34 @@ struct GatherArguments {
     uint first;
     uint geometryIndex;
     uint opaque;
+    uint keyCount;
+    uint keyStride;
+    uint padding;
 };
+
+struct MotionBoxArguments {
+    Ptr<float> positions;
+    Ptr<uint> indices;
+    Ptr<float> boxes;
+    AtomicPtr<uint> bounds;
+    uint stride;
+    uint keyStride;
+    uint keyCount;
+    uint count;
+    Ptr<float4> packed;
+};
+
+//! An entry is the instance index, the motion record index and the address of the ordered BLAS bounds.
+struct MotionInstanceArguments {
+    Ptr<uint4> records;
+    Ptr<uint4> table;
+    Ptr<uint4> entries;
+    uint count;
+    uint padding;
+};
+
+//! Bit in the instance flags of a software TLAS record that names a motion record.
+static const uint instanceMotion = 0x80;
 
 struct BuildArguments {
     Ptr<uint4> storage;
@@ -36,7 +63,7 @@ struct BuildArguments {
     uint shift;
     uint blockCount;
     uint level;
-    uint padding;
+    Ptr<uint4> motion;
 };
 
 static const uint clusterRadius = 16;

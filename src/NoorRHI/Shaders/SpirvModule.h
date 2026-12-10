@@ -11,7 +11,9 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <spirv/unified1/spirv.hpp11>
@@ -36,8 +38,13 @@ public:
     //! The code with its named function replaced as replaceFunction does; it reads only the instructions before the functions and copies the rest.
     [[nodiscard]] static std::expected<std::vector<std::uint32_t>, Error> spliceFunction(std::span<const std::uint32_t> code, std::string_view name,
                                                                                          std::span<const std::uint32_t> donor);
-    //! Copies the donor function donorName and its callees as the function name; callees and variables link to the host as in replaceFunction.
-    [[nodiscard]] std::expected<void, Error> addFunction(std::string_view name, std::span<const std::uint32_t> donor, std::string_view donorName);
+    struct AddedFunction {
+        std::string_view name;
+        std::span<const std::uint32_t> donor;
+        std::string_view donorName;
+    };
+    //! Copies each donor function donorName and its callees as the function name, in order; callees and variables link to the host as in replaceFunction.
+    [[nodiscard]] std::expected<void, Error> addFunctions(std::span<const AddedFunction> functions);
     //! The function name(index, payload) calls callee index with the payload and returns its result, or returns the payload for other indices.
     [[nodiscard]] std::expected<void, Error> writeSwitch(std::string_view name, std::span<const std::string_view> callees);
 
@@ -105,6 +112,13 @@ private:
         std::size_t begin = 0;
         std::size_t end = 0;
     };
+    struct Annotations {
+        std::unordered_map<std::uint32_t, std::vector<Instruction>> decorations;
+        std::unordered_map<std::uint32_t, std::string> names;
+
+        const std::vector<Instruction>& of(std::uint32_t id) const;
+        std::string_view name(std::uint32_t id) const;
+    };
     struct Merge {
         SpirvModule& donor;
         std::map<std::uint32_t, std::uint32_t> ids;
@@ -113,6 +127,13 @@ private:
         std::vector<Instruction> annotations;
         //! The type of each host function, taken before the functions are set apart.
         std::map<std::uint32_t, std::uint32_t> functionTypes;
+        //! The annotations and names of the host, kept current as the merge adds to it.
+        Annotations hostAnnotations;
+        //! The donor instruction that defines each id, as the donor does not change while it merges.
+        std::vector<const Instruction*> definitions = donor.definitionTable();
+        Annotations donorAnnotations = donor.annotationIndex();
+
+        const Instruction* definition(const std::uint32_t id) const { return id < definitions.size() ? definitions[id] : nullptr; }
     };
     //! The merged body of a replaced function and the donor callees copied for it.
     struct Replacement {
@@ -167,6 +188,8 @@ private:
 
     static std::uint32_t resultId(const Instruction& instruction);
     Instruction* definition(std::uint32_t id);
+    std::vector<const Instruction*> definitionTable() const;
+    Annotations annotationIndex() const;
     std::uint32_t decoration(std::uint32_t id, spv::Decoration kind) const;
     bool decorated(std::uint32_t id, spv::Decoration kind) const;
     std::vector<std::uint32_t> variables() const;

@@ -1,13 +1,17 @@
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <numbers>
 #include <vector>
 
 #include "CallTypes.h"
 #include "CallableCaller.slang.h"
 #include "CallableShaders.slang.h"
 #include "HitFilter.slang.h"
+#include "Motion.h"
+#include "Motion.slang.h"
 #include "RayGrid.slang.h"
 #include "RayQuery.slang.h"
 #include "RayTracing.h"
@@ -410,4 +414,125 @@ TEST_CASE("a dynamic BLAS follows its triangles after an update") {
     const std::expected<std::uint32_t, Error> value = filterRay(*device, layers, AcceptAll);
     REQUIRE_OK(value);
     CHECK(getHit(*value) == 0x41u);
+}
+
+namespace {
+
+constexpr std::uint32_t motionWidth = 64;
+constexpr std::uint32_t motionTimes = 9;
+constexpr float motionStart = -2.0f;
+constexpr float motionStep = 4.0f / motionWidth;
+constexpr float motionMargin = 0.03f;
+
+struct MotionScene {
+    Buffer<float3> positions;
+    Buffer<float3> keyedPositions;
+    Buffer<std::uint32_t> indices;
+    AccelerationStructure blas;
+    AccelerationStructure deformed;
+    AccelerationStructure tlas;
+    std::vector<MotionKey> moving;
+    std::vector<MotionKey> rotating;
+    std::array<Instance, 3> instances;
+};
+
+float4x4 makeTransform(const float angle, const float x, const float y) {
+    float4x4 transform;
+    transform.values[0][0] = std::cos(angle);
+    transform.values[0][1] = -std::sin(angle);
+    transform.values[1][0] = std::sin(angle);
+    transform.values[1][1] = std::cos(angle);
+    transform.values[2][2] = 1.0f;
+    transform.values[3][3] = 1.0f;
+    transform.values[0][3] = x;
+    transform.values[1][3] = y;
+    return transform;
+}
+
+std::vector<float3> makeQuad(const float x, const float halfWidth, const float halfHeight) {
+    return {{x - halfWidth, -halfHeight, 0.0f}, {x + halfWidth, -halfHeight, 0.0f}, {x + halfWidth, halfHeight, 0.0f}, {x - halfWidth, halfHeight, 0.0f}};
+}
+
+std::expected<void, Error> openMotionScene(Device& device, MotionScene& scene) {
+    const std::vector<float3> quad = makeQuad(0.0f, 1.0f, 0.1f);
+    std::vector<float3> keyed = makeQuad(-1.0f, 0.5f, 0.5f);
+    const std::vector<float3> last = makeQuad(1.0f, 0.5f, 0.5f);
+    keyed.insert(keyed.end(), last.begin(), last.end());
+    const std::vector<std::uint32_t> triangles{0, 1, 2, 0, 2, 3};
+    for (std::expected<void, Error> step : {scene.positions.open(device, quad.size()), scene.keyedPositions.open(device, keyed.size()),
+                                            scene.indices.open(device, triangles.size())})
+        if (!step)
+            return step;
+    for (std::expected<void, Error> step : {scene.positions.upload(quad), scene.keyedPositions.upload(keyed), scene.indices.upload(triangles)})
+        if (!step)
+            return step;
+    const TriangleGeometry geometry{.positions = scene.positions.getPtr(), .indices = scene.indices.getPtr(), .triangleCount = 2};
+    if (std::expected<void, Error> built = scene.blas.build(device, {&geometry, 1}); !built)
+        return built;
+    const TriangleGeometry deforming{.positions = scene.keyedPositions.getPtr(),
+                                     .indices = scene.indices.getPtr(),
+                                     .triangleCount = 2,
+                                     .keyCount = 2,
+                                     .keyStride = 4 * sizeof(float3)};
+    if (std::expected<void, Error> built = scene.deformed.build(device, {&deforming, 1}); !built)
+        return built;
+    const std::array<float4x4, 2> moving{makeTransform(0.0f, -1.0f, -2.0f), makeTransform(0.0f, 1.0f, -2.0f)};
+    const std::array<float4x4, 2> rotating{makeTransform(0.0f, 0.0f, 0.0f), makeTransform(std::numbers::pi_v<float> / 2.0f, 0.0f, 0.0f)};
+    scene.moving = makeMotionKeys(moving);
+    scene.rotating = makeMotionKeys(rotating);
+    scene.instances[0] = {.blas = &scene.blas, .customIndex = 0, .motion = scene.moving};
+    scene.instances[1] = {.blas = &scene.blas, .customIndex = 1, .motion = scene.rotating};
+    scene.instances[2] = {.blas = &scene.deformed, .transform = makeTransform(0.0f, 0.0f, 2.0f), .customIndex = 2};
+    return scene.tlas.build(device, scene.instances);
+}
+
+//! Returns the custom index plus one of the instance that the ray at x and row y hits at time t, zero for a miss, or -1 near an edge.
+int expectMotionHit(const float x, const float y, const float time) {
+    const auto inside = [](const float value, const float half) { return std::abs(value) < half - motionMargin ? 1 : std::abs(value) > half + motionMargin ? 0 : -1; };
+    if (y < -1.0f) {
+        const int hit = inside(x - (-1.0f + 2.0f * time), 1.0f);
+        return hit > 0 ? 1 : hit;
+    }
+    if (y > 1.0f) {
+        const int hit = inside(x - (-1.0f + 2.0f * time), 0.5f);
+        return hit > 0 ? 3 : hit;
+    }
+    const float angle = time * std::numbers::pi_v<float> / 2.0f;
+    const int along = inside(x * std::cos(angle), 1.0f);
+    const int across = inside(x * std::sin(angle), 0.1f);
+    if (along == 0 || across == 0)
+        return 0;
+    return along < 0 || across < 0 ? -1 : 2;
+}
+
+}
+
+TEST_CASE("timed ray queries see instances that move and triangles that deform") {
+    static_assert(sizeof(MotionKey) == 64);
+    Device* device = Test::getDevice();
+    REQUIRE(device);
+    MotionScene scene;
+    REQUIRE_OK(openMotionScene(*device, scene));
+    ComputePipeline pipeline;
+    REQUIRE_OK(pipeline.open(*device, Motion::motionQueryMain));
+    Buffer<std::uint32_t> output;
+    REQUIRE_OK(output.open(*device, motionWidth * motionTimes));
+    for (const float y : {-2.0f, 0.0f, 2.0f}) {
+        CommandList list(*device);
+        list.dispatch(pipeline, {motionWidth, motionTimes},
+                      Motion::Arguments{output.getPtr(), scene.tlas.getHandle(), motionStart, y, motionStep, motionWidth, motionTimes});
+        REQUIRE_OK(Test::execute(*device, std::move(list)));
+        std::vector<std::uint32_t> hits(motionWidth * motionTimes);
+        REQUIRE_OK(output.download(hits));
+        for (std::uint32_t time = 0; time < motionTimes; ++time)
+            for (std::uint32_t column = 0; column < motionWidth; ++column) {
+                const float x = motionStart + (static_cast<float>(column) + 0.5f) * motionStep;
+                const int expected = expectMotionHit(x, y, static_cast<float>(time) / (motionTimes - 1));
+                if (expected < 0)
+                    continue;
+                const std::uint32_t hit = hits[time * motionWidth + column];
+                const std::uint32_t wanted = expected == 0 ? 0u : static_cast<std::uint32_t>(expected) | 0x100u;
+                CHECK(hit == wanted);
+            }
+    }
 }

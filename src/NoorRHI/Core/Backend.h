@@ -152,15 +152,54 @@ struct TimestampQuery {
     virtual double getMilliseconds() = 0;
 };
 
+struct AccelerationStructure;
+
+//! Two words per record and then the keys: the first key word, the key count, the instance flags and the shader binding table offset; then the address of the one-instance TLAS of a hardware BLAS and the deform table address.
+struct MotionRecords {
+    std::vector<uint4> table;
+    std::vector<std::uint32_t> instances;
+    std::vector<const AccelerationStructure*> structures;
+};
+
 struct AccelerationStructure {
     virtual ~AccelerationStructure() = default;
 
     virtual std::expected<void, Error> refit() = 0;
-    virtual std::expected<void, Error> update(std::span<const InstanceRecord> records) = 0;
+    virtual std::expected<void, Error> update(std::span<const InstanceRecord> records, const MotionRecords& motion) = 0;
     virtual std::expected<void, Error> update(Ptr<InstanceRecord> records, std::uint32_t count) = 0;
 
     std::uint64_t address = 0;
+    std::uint64_t deformTable = 0;
+    //! The six ordered floats of the BLAS bounds on the hardware path.
+    std::uint64_t bounds = 0;
 };
+
+struct SoftwareBuildKernels {
+    NoorRHI::ComputePipeline resetBounds;
+    NoorRHI::ComputePipeline gatherTriangles;
+    NoorRHI::ComputePipeline prepareInstances;
+    NoorRHI::ComputePipeline computeMortonCodes;
+    NoorRHI::ComputePipeline countDigits;
+    NoorRHI::ComputePipeline scanDigitCounts;
+    NoorRHI::ComputePipeline scatterDigits;
+    NoorRHI::ComputePipeline placeLeaves;
+    NoorRHI::ComputePipeline reduceTreeLevel;
+    NoorRHI::ComputePipeline writeNodes;
+    NoorRHI::ComputePipeline beginClusters;
+    NoorRHI::ComputePipeline findNeighbors;
+    NoorRHI::ComputePipeline mergeClusters;
+    NoorRHI::ComputePipeline scanClusters;
+    NoorRHI::ComputePipeline compactClusters;
+    NoorRHI::ComputePipeline finishClusters;
+    NoorRHI::ComputePipeline beginCollapse;
+    NoorRHI::ComputePipeline collapseNodes;
+    NoorRHI::ComputePipeline prepareCollapse;
+    NoorRHI::ComputePipeline resetMotionBounds;
+    NoorRHI::ComputePipeline gatherMotionBoxes;
+    NoorRHI::ComputePipeline placeMotionInstances;
+};
+
+std::expected<std::shared_ptr<const SoftwareBuildKernels>, Error> getBuildKernels(NoorRHI::Device& device);
 
 struct RayTracingLibrary : Compilation {
     RayTracingInterface interface;
@@ -182,9 +221,12 @@ using RayTracingLibraryResult = std::expected<std::shared_ptr<RayTracingLibrary>
 using RayTracingPipelineResult = std::expected<std::shared_ptr<const RayTracingPipeline>, Error>;
 
 std::expected<InstanceRecord, Error> makeInstanceRecord(const Instance& instance);
+//! Gives each instance that moves or deforms a motion record, whose index replaces its shader binding table offset.
+std::expected<MotionRecords, Error> makeMotionRecords(std::span<const Instance> instances, std::span<InstanceRecord> records);
+std::vector<uint4> makeDeformTable(std::span<const TriangleGeometry> geometry);
 
 AccelerationStructureResult buildHardwareBlas(NoorRHI::Device& device, std::span<const TriangleGeometry> geometry, BuildMode mode);
-AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records);
+AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records, const MotionRecords& motion);
 AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, Ptr<InstanceRecord> records, std::uint32_t count);
 RayTracingLibraryResult openHardwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface, bool background);
 RayTracingPipelineResult openHardwarePipeline(NoorRHI::Device& device, std::span<const std::shared_ptr<RayTracingLibrary>> libraries,
@@ -202,7 +244,7 @@ std::expected<std::vector<std::byte>, Error> linkFunctions(std::span<const std::
                                                            std::span<const std::string_view> callees);
 
 AccelerationStructureResult buildSoftwareBlas(NoorRHI::Device& device, std::span<const TriangleGeometry> geometry, BuildMode mode);
-AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records);
+AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records, const MotionRecords& motion);
 AccelerationStructureResult buildSoftwareTlas(NoorRHI::Device& device, Ptr<InstanceRecord> records, std::uint32_t count);
 RayTracingLibraryResult openSoftwareLibrary(NoorRHI::Device& device, const RayTracingPipelineDesc& desc, const RayTracingInterface& interface);
 RayTracingPipelineResult openSoftwarePipeline(NoorRHI::Device& device, std::span<const std::shared_ptr<RayTracingLibrary>> libraries,

@@ -20,12 +20,31 @@ struct RayTracingLibrary;
 struct RayTracingPipeline;
 }
 
+//! One pose of a moving instance, M = T * R * S with S upper triangular, so that keys blend into rigid motion without shear.
+struct MotionKey {
+    //! S xx, xy, xz, yy.
+    float4 scale;
+    //! S yz, zz.
+    float4 shear;
+    float4 rotation;
+    float4 translation;
+};
+static_assert(sizeof(MotionKey) == 64);
+
+//! Decomposes the affine transforms, with each rotation on the near side of the one before, so that neighbor keys blend the short way.
+std::vector<MotionKey> makeMotionKeys(std::span<const float4x4> transforms);
+//! Keys spread evenly over [0, 1]; neighbor keys blend scale, shear and translation linearly and rotation spherically.
+float4x4 interpolateMotion(std::span<const MotionKey> keys, float time);
+
 struct TriangleGeometry {
     Ptr<float3> positions;
     Ptr<std::uint32_t> indices;
     std::uint32_t triangleCount = 0;
     std::uint32_t stride = 3 * sizeof(float);
     bool opaque = true;
+    //! Key k of vertex v is at positions + k * keyStride + v * stride; the keys spread evenly over [0, 1] and only a query with a time sees them.
+    std::uint32_t keyCount = 1;
+    std::uint32_t keyStride = 0;
 };
 
 enum class BuildMode : std::uint8_t { Static, Dynamic };
@@ -55,6 +74,8 @@ struct Instance {
     std::uint8_t mask = 0xff;
     //! The instance flags above; a query that culls back faces culls them only on instances without instanceNoCull.
     std::uint8_t flags = instanceNoCull;
+    //! With two or more keys the instance moves and transform is unused; only a query with a time sees an instance that moves or deforms.
+    std::span<const MotionKey> motion;
 };
 
 class AccelerationStructure {

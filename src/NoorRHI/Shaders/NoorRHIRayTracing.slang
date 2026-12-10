@@ -36,6 +36,165 @@ public interface IHitFilter {
     [mutating] HitVerdict filter(RayCandidate candidate);
 }
 
+//! M = T * R * S with S upper triangular: scale holds S xx, xy, xz, yy and shear holds S yz, zz.
+public struct MotionKey {
+    public float4 scale;
+    public float4 shear;
+    public float4 rotation;
+    public float4 translation;
+}
+
+Ptr<T> noorrhi_pointer_at<T>(uint2 address) {
+    Ptr<T> pointer;
+    pointer.low = address.x;
+    pointer.high = address.y;
+    return pointer;
+}
+
+float4 noorrhi_slerp(float4 a, float4 b, float f) {
+    const float cosine = min(dot(a, b), 1.0);
+    float wa = 1.0 - f;
+    float wb = f;
+    if (cosine < 0.9995) {
+        const float angle = acos(cosine);
+        wa = sin(wa * angle) / sin(angle);
+        wb = sin(wb * angle) / sin(angle);
+    }
+    return normalize(a * wa + b * wb);
+}
+
+float3x4 noorrhi_compose(float4 scale, float4 shear, float4 q, float3 translation) {
+    const float3x3 rotation = float3x3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y - q.z * q.w), 2.0 * (q.x * q.z + q.y * q.w),
+                                       2.0 * (q.x * q.y + q.z * q.w), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z - q.x * q.w),
+                                       2.0 * (q.x * q.z - q.y * q.w), 2.0 * (q.y * q.z + q.x * q.w), 1.0 - 2.0 * (q.x * q.x + q.y * q.y));
+    const float3x3 upper = float3x3(scale.x, scale.y, scale.z, 0.0, scale.w, shear.x, 0.0, 0.0, shear.y);
+    const float3x3 linear = mul(rotation, upper);
+    return float3x4(float4(linear[0], translation.x), float4(linear[1], translation.y), float4(linear[2], translation.z));
+}
+
+//! Keys spread evenly over [0, 1]; neighbor keys blend scale, shear and translation linearly and rotation spherically, as makeMotionKeys expects.
+public float3x4 interpolateMotion(Ptr<MotionKey> keys, uint count, float time) {
+    if (count == 1) {
+        const MotionKey key = keys[0];
+        return noorrhi_compose(key.scale, key.shear, key.rotation, key.translation.xyz);
+    }
+    const float position = saturate(time) * float(count - 1);
+    const uint segment = min(uint(position), count - 2);
+    const float f = position - float(segment);
+    const MotionKey a = keys[segment];
+    const MotionKey b = keys[segment + 1];
+    return noorrhi_compose(lerp(a.scale, b.scale, f), lerp(a.shear, b.shear, f), noorrhi_slerp(a.rotation, b.rotation, f),
+                           lerp(a.translation.xyz, b.translation.xyz, f));
+}
+
+public float3x4 invertAffine(float3x4 transform) {
+    const float3 row0 = transform[0].xyz;
+    const float3 row1 = transform[1].xyz;
+    const float3 row2 = transform[2].xyz;
+    const float3 cofactor0 = cross(row1, row2);
+    const float3 cofactor1 = cross(row2, row0);
+    const float3 cofactor2 = cross(row0, row1);
+    const float3x3 inverse = transpose(float3x3(cofactor0, cofactor1, cofactor2)) / dot(row0, cofactor0);
+    const float3 translation = -mul(inverse, float3(transform[0].w, transform[1].w, transform[2].w));
+    return float3x4(float4(inverse[0], translation.x), float4(inverse[1], translation.y), float4(inverse[2], translation.z));
+}
+
+static const uint noorrhi_flag_cull_disable = 1;
+static const uint noorrhi_flag_counter_clockwise = 2;
+static const uint noorrhi_flag_force_opaque = 4;
+static const uint noorrhi_flag_force_no_opaque = 8;
+
+struct NoorRHIDeformedHit {
+    float t;
+    float2 barycentrics;
+    bool frontFace;
+    bool opaque;
+}
+
+float3 noorrhi_deformed_vertex(Ptr<float> positions, uint4 layout, uint vertex, uint key, float f) {
+    const Ptr<float> first = positions + (key * layout.y + vertex * layout.x);
+    const Ptr<float> second = first + layout.y;
+    return lerp(float3(first[0], first[1], first[2]), float3(second[0], second[1], second[2]), f);
+}
+
+//! A deform table holds the geometry and key counts and the packed copy, then per geometry the positions and indices addresses, then the vertex and key
+//! strides in words, the opacity and the first triangle in the packed copy; a BLAS without a packed copy reads the indexed positions.
+bool noorrhi_intersect_deformed(Ptr<uint4> deform, uint geometry, uint primitive, float time, float3 origin, float3 direction, float tMin, float tMax,
+                                uint flags, uint instanceFlags, out NoorRHIDeformedHit hit) {
+    hit = {};
+    const uint4 header = deform[0];
+    const uint keyCount = header.y;
+    const uint4 layout = deform[2 + geometry * 2];
+    const float position = saturate(time) * float(keyCount - 1);
+    const uint key = min(uint(position), keyCount - 2);
+    const float f = position - float(key);
+    float3 vertex;
+    float3 edge1;
+    float3 edge2;
+    if ((header.z | header.w) != 0) {
+        const Ptr<float4> packed = noorrhi_pointer_at<float4>(header.zw) + ((layout.w + primitive) * keyCount + key) * 3;
+        const float4 near0 = packed[0];
+        const float4 near1 = packed[1];
+        const float near2 = packed[2].x;
+        const float4 far0 = packed[3];
+        const float4 far1 = packed[4];
+        const float far2 = packed[5].x;
+        const float4 first = lerp(near0, far0, f);
+        const float4 second = lerp(near1, far1, f);
+        vertex = first.xyz;
+        edge1 = float3(first.w, second.xy);
+        edge2 = float3(second.zw, lerp(near2, far2, f));
+    } else {
+        const uint4 buffers = deform[1 + geometry * 2];
+        const Ptr<uint> indices = noorrhi_pointer_at<uint>(buffers.zw) + primitive * 3;
+        const Ptr<float> positions = noorrhi_pointer_at<float>(buffers.xy);
+        vertex = noorrhi_deformed_vertex(positions, layout, indices[0], key, f);
+        edge1 = noorrhi_deformed_vertex(positions, layout, indices[1], key, f) - vertex;
+        edge2 = noorrhi_deformed_vertex(positions, layout, indices[2], key, f) - vertex;
+    }
+    const float3 p = cross(direction, edge2);
+    const float determinant = dot(edge1, p);
+    if (determinant == 0.0)
+        return false;
+    const float reciprocal = 1.0 / determinant;
+    const float3 s = origin - vertex;
+    const float u = dot(s, p) * reciprocal;
+    if (u < 0.0 || u > 1.0)
+        return false;
+    const float3 q = cross(s, edge1);
+    const float v = dot(direction, q) * reciprocal;
+    if (v < 0.0 || u + v > 1.0)
+        return false;
+    const float t = dot(edge2, q) * reciprocal;
+    if (t < tMin || t > tMax)
+        return false;
+    const bool frontFace = (determinant > 0.0) != ((instanceFlags & noorrhi_flag_counter_clockwise) != 0);
+    if ((instanceFlags & noorrhi_flag_cull_disable) == 0) {
+        if ((flags & RAY_FLAG_CULL_BACK_FACING_TRIANGLES) != 0 && !frontFace)
+            return false;
+        if ((flags & RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) != 0 && frontFace)
+            return false;
+    }
+    bool opaque = layout.z != 0;
+    if ((instanceFlags & noorrhi_flag_force_opaque) != 0)
+        opaque = true;
+    if ((instanceFlags & noorrhi_flag_force_no_opaque) != 0)
+        opaque = false;
+    if ((flags & RAY_FLAG_FORCE_OPAQUE) != 0)
+        opaque = true;
+    if ((flags & RAY_FLAG_FORCE_NON_OPAQUE) != 0)
+        opaque = false;
+    if ((flags & RAY_FLAG_CULL_OPAQUE) != 0 && opaque)
+        return false;
+    if ((flags & RAY_FLAG_CULL_NON_OPAQUE) != 0 && !opaque)
+        return false;
+    hit.t = t;
+    hit.barycentrics = float2(u, v);
+    hit.frontFace = frontFace;
+    hit.opaque = opaque;
+    return true;
+}
+
 #if !defined(NOORRHI_RAYTRACING_FALLBACK)
 
 RaytracingAccelerationStructure noorrhi_scene(AccelerationStructureHandle scene) {
@@ -87,6 +246,179 @@ public bool traceRayInline(AccelerationStructureHandle scene, uint flags, uint m
     return traceRayInline(scene, flags, mask, ray, filter, hit);
 }
 
+//! A hardware TLAS keeps the address of its motion table in the 16 bytes in front of it; an empty scene has no TLAS and no table.
+Ptr<uint4> noorrhi_motion_table(AccelerationStructureHandle scene) {
+    if (scene.low == 0 && scene.high == 0)
+        return noorrhi_pointer_at<uint4>(uint2(0, 0));
+    const uint64_t prefix = (uint64_t(scene.low) | uint64_t(scene.high) << 32) - 16;
+    return noorrhi_pointer_at<uint4>(Ptr<uint4>(prefix)[0].xy);
+}
+
+bool noorrhi_ends(HitVerdict verdict, uint flags) {
+    return verdict == HitVerdict.AcceptAndEnd || (flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0;
+}
+
+//! Instances that move or deform are procedural boxes, whose shader binding table offset names their motion record. The main loop handles triangles
+//! like the static trace; only a box enters the motion loop, which drives the nested query of a moving instance and has the second filter call site.
+public bool traceRayInline<F : IHitFilter>(AccelerationStructureHandle scene, uint flags, uint mask, RayDesc ray, float time, inout F filter, out RayHit hit) {
+    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_NONE> nested;
+    query.TraceRayInline(noorrhi_scene(scene), flags, mask, ray);
+    RayCandidate committed = {};
+    Ptr<uint4> table = noorrhi_pointer_at<uint4>(uint2(0, 0));
+    bool tableRead = false;
+    while (query.Proceed()) {
+        if (query.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) {
+            RayCandidate candidate;
+            candidate.t = query.CandidateTriangleRayT();
+            candidate.barycentrics = query.CandidateTriangleBarycentrics();
+            candidate.instanceIndex = query.CandidateInstanceIndex();
+            candidate.instanceId = query.CandidateInstanceID();
+            candidate.primitiveIndex = query.CandidatePrimitiveIndex();
+            candidate.geometryIndex = query.CandidateGeometryIndex();
+            candidate.frontFace = query.CandidateTriangleFrontFace();
+            candidate.objectRayOrigin = query.CandidateObjectRayOrigin();
+            candidate.objectRayDirection = query.CandidateObjectRayDirection();
+            const HitVerdict verdict = filter.filter(candidate);
+            if (verdict == HitVerdict.Ignore)
+                continue;
+            query.CommitNonOpaqueTriangleHit();
+            if (verdict == HitVerdict.AcceptAndEnd)
+                query.Abort();
+            continue;
+        }
+        //! Only a procedural box reads the motion table, once per ray; without one, the box is no instance of this scene.
+        if (!tableRead) {
+            table = noorrhi_motion_table(scene);
+            tableRead = true;
+        }
+        if (isNull(table))
+            continue;
+        const Ptr<uint4> record = table + query.CandidateInstanceContributionToHitGroupIndex() * 2;
+        const uint4 info = record[0];
+        const uint4 links = record[1];
+        const uint instanceIndex = query.CandidateInstanceIndex();
+        const uint instanceId = query.CandidateInstanceID();
+        const float limit = query.CommittedStatus() == COMMITTED_NOTHING ? ray.TMax : query.CommittedRayT();
+        const bool moving = info.y != 0;
+        RayDesc objectRay = ray;
+        objectRay.Origin = query.CandidateObjectRayOrigin();
+        objectRay.Direction = query.CandidateObjectRayDirection();
+        objectRay.TMax = limit;
+        if (moving) {
+            const Ptr<uint4> keys = table + info.x;
+            const float3x4 worldToObject = invertAffine(interpolateMotion(noorrhi_pointer_at<MotionKey>(uint2(keys.low, keys.high)), info.y, time));
+            objectRay.Origin = mul(worldToObject, float4(ray.Origin, 1.0));
+            objectRay.Direction = mul(worldToObject, float4(ray.Direction, 0.0));
+            nested.TraceRayInline(RaytracingAccelerationStructure(uint64_t(links.x) | uint64_t(links.y) << 32), flags, 0xff, objectRay);
+        }
+        RayCandidate found = {};
+        bool accepted = false;
+        bool ends = false;
+        bool pending = true;
+        for (;;) {
+            bool triangle = false;
+            uint geometry = query.CandidateGeometryIndex();
+            uint primitive = query.CandidatePrimitiveIndex();
+            float nearest = limit;
+            if (moving) {
+                if (!nested.Proceed())
+                    break;
+                triangle = nested.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE;
+                geometry = nested.CandidateGeometryIndex();
+                primitive = nested.CandidatePrimitiveIndex();
+                if (nested.CommittedStatus() != COMMITTED_NOTHING)
+                    nearest = nested.CommittedRayT();
+            } else if (!pending) {
+                break;
+            }
+            pending = false;
+            RayCandidate candidate;
+            candidate.instanceIndex = instanceIndex;
+            candidate.instanceId = instanceId;
+            candidate.primitiveIndex = primitive;
+            candidate.geometryIndex = geometry;
+            candidate.objectRayOrigin = objectRay.Origin;
+            candidate.objectRayDirection = objectRay.Direction;
+            bool opaque = false;
+            if (triangle) {
+                candidate.t = nested.CandidateTriangleRayT();
+                candidate.barycentrics = nested.CandidateTriangleBarycentrics();
+                candidate.frontFace = nested.CandidateTriangleFrontFace();
+            } else {
+                NoorRHIDeformedHit deformed;
+                if (!noorrhi_intersect_deformed(noorrhi_pointer_at<uint4>(links.zw), geometry, primitive, time, objectRay.Origin, objectRay.Direction, ray.TMin,
+                                                nearest, flags, info.z, deformed))
+                    continue;
+                candidate.t = deformed.t;
+                candidate.barycentrics = deformed.barycentrics;
+                candidate.frontFace = deformed.frontFace;
+                opaque = deformed.opaque;
+            }
+            const HitVerdict verdict = opaque ? HitVerdict.Accept : filter.filter(candidate);
+            if (verdict == HitVerdict.Ignore)
+                continue;
+            found = candidate;
+            accepted = true;
+            ends = noorrhi_ends(verdict, flags);
+            if (!moving)
+                break;
+            if (triangle)
+                nested.CommitNonOpaqueTriangleHit();
+            else
+                nested.CommitProceduralPrimitiveHit(candidate.t);
+            if (ends)
+                nested.Abort();
+        }
+        //! The nested query commits opaque triangles without a candidate, so its committed status, not the filter, decides a moving hit.
+        if (moving) {
+            accepted = nested.CommittedStatus() != COMMITTED_NOTHING;
+            ends = ends || (flags & RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) != 0;
+        }
+        if (!accepted)
+            continue;
+        if (moving && nested.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            found.instanceIndex = instanceIndex;
+            found.instanceId = instanceId;
+            found.t = nested.CommittedRayT();
+            found.barycentrics = nested.CommittedTriangleBarycentrics();
+            found.primitiveIndex = nested.CommittedPrimitiveIndex();
+            found.geometryIndex = nested.CommittedGeometryIndex();
+            found.frontFace = nested.CommittedTriangleFrontFace();
+        }
+        query.CommitProceduralPrimitiveHit(found.t);
+        committed = found;
+        if (ends)
+            query.Abort();
+    }
+    hit = {};
+    if (query.CommittedStatus() == COMMITTED_NOTHING)
+        return false;
+    if (query.CommittedStatus() == COMMITTED_PROCEDURAL_PRIMITIVE_HIT) {
+        hit.t = committed.t;
+        hit.barycentrics = committed.barycentrics;
+        hit.instanceIndex = committed.instanceIndex;
+        hit.instanceId = committed.instanceId;
+        hit.primitiveIndex = committed.primitiveIndex;
+        hit.geometryIndex = committed.geometryIndex;
+        hit.frontFace = committed.frontFace;
+        return true;
+    }
+    hit.t = query.CommittedRayT();
+    hit.barycentrics = query.CommittedTriangleBarycentrics();
+    hit.instanceIndex = query.CommittedInstanceIndex();
+    hit.instanceId = query.CommittedInstanceID();
+    hit.primitiveIndex = query.CommittedPrimitiveIndex();
+    hit.geometryIndex = query.CommittedGeometryIndex();
+    hit.frontFace = query.CommittedTriangleFrontFace();
+    return true;
+}
+
+public bool traceRayInline(AccelerationStructureHandle scene, uint flags, uint mask, RayDesc ray, float time, out RayHit hit) {
+    NoorRHIAcceptAllHits filter;
+    return traceRayInline(scene, flags, mask, ray, time, filter, hit);
+}
+
 public void traceRay<P>(AccelerationStructureHandle scene, uint flags, uint mask, uint hitGroupOffset, uint hitGroupStride, uint missIndex, RayDesc ray,
                         inout P payload) {
     TraceRay(noorrhi_scene(scene), flags, mask, hitGroupOffset, hitGroupStride, missIndex, ray, payload);
@@ -133,6 +465,8 @@ static const uint noorrhi_instance_cull_disable = 1;
 static const uint noorrhi_instance_front_counter_clockwise = 2;
 static const uint noorrhi_instance_force_opaque = 4;
 static const uint noorrhi_instance_force_no_opaque = 8;
+//! The instance has a motion record, whose index stands in its shader binding table offset.
+static const uint noorrhi_instance_motion = 0x80;
 
 //! Slang allows the built-in type only in ray tracing stages, so WGSL compute rejects it.
 public struct BuiltInTriangleIntersectionAttributes {
@@ -223,6 +557,8 @@ struct NoorRHIInstanceRay {
     uint octant;
     uint item;
     uint4 info;
+    uint2 deform;
+    float time;
 }
 
 uint noorrhi_byte(uint2 plane, uint slot) {
@@ -265,6 +601,57 @@ uint noorrhi_wide_hits(Ptr<uint4> node, NoorRHIInstanceRay instanceRay, float tM
     return hits;
 }
 
+//! The hit of a static triangle of a software BLAS, with the culling and the opacity of the instance and the ray.
+bool noorrhi_static_triangle(Ptr<uint4> triangle, uint4 word0, uint4 word1, NoorRHIInstanceRay instanceRay, RayDesc ray, uint flags, uint instanceFlags,
+                             float tMax, out float t, out float u, out float v, out bool frontFace, out bool opaque) {
+    t = 0.0;
+    u = 0.0;
+    v = 0.0;
+    frontFace = false;
+    opaque = false;
+    const uint4 word2 = triangle[2];
+    const float3 vertex = asfloat(word0.xyz);
+    const float3 edge1 = asfloat(word1.xyz);
+    const float3 edge2 = asfloat(word2.xyz);
+    const float3 p = cross(instanceRay.direction, edge2);
+    const float determinant = dot(edge1, p);
+    if (determinant == 0.0)
+        return false;
+    const float reciprocal = 1.0 / determinant;
+    const float3 s = instanceRay.origin - vertex;
+    u = dot(s, p) * reciprocal;
+    if (u < 0.0 || u > 1.0)
+        return false;
+    const float3 q = cross(s, edge1);
+    v = dot(instanceRay.direction, q) * reciprocal;
+    if (v < 0.0 || u + v > 1.0)
+        return false;
+    t = dot(edge2, q) * reciprocal;
+    if (t < ray.TMin || t > tMax)
+        return false;
+    frontFace = (determinant > 0.0) != ((instanceFlags & noorrhi_instance_front_counter_clockwise) != 0);
+    if ((instanceFlags & noorrhi_instance_cull_disable) == 0) {
+        if ((flags & RAY_FLAG_CULL_BACK_FACING_TRIANGLES) != 0 && !frontFace)
+            return false;
+        if ((flags & RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) != 0 && frontFace)
+            return false;
+    }
+    opaque = (word2.w & 1u) != 0;
+    if ((instanceFlags & noorrhi_instance_force_opaque) != 0)
+        opaque = true;
+    if ((instanceFlags & noorrhi_instance_force_no_opaque) != 0)
+        opaque = false;
+    if ((flags & RAY_FLAG_FORCE_OPAQUE) != 0)
+        opaque = true;
+    if ((flags & RAY_FLAG_FORCE_NON_OPAQUE) != 0)
+        opaque = false;
+    if ((flags & RAY_FLAG_CULL_OPAQUE) != 0 && opaque)
+        return false;
+    if ((flags & RAY_FLAG_CULL_NON_OPAQUE) != 0 && !opaque)
+        return false;
+    return true;
+}
+
 void noorrhi_test_triangles<F : INoorRHIHitFilter>(Ptr<uint4> triangles, uint first, uint count, NoorRHIInstanceRay instanceRay, RayDesc ray, uint flags,
                                                    inout F filter, inout NoorRHITraversal traversal) {
     const uint instanceFlags = instanceRay.info.w >> 24;
@@ -272,45 +659,23 @@ void noorrhi_test_triangles<F : INoorRHIHitFilter>(Ptr<uint4> triangles, uint fi
         const Ptr<uint4> triangle = triangles + primitive * noorrhi_triangle_words;
         const uint4 word0 = triangle[0];
         const uint4 word1 = triangle[1];
-        const uint4 word2 = triangle[2];
-        const float3 vertex = asfloat(word0.xyz);
-        const float3 edge1 = asfloat(word1.xyz);
-        const float3 edge2 = asfloat(word2.xyz);
-        const float3 p = cross(instanceRay.direction, edge2);
-        const float determinant = dot(edge1, p);
-        if (determinant == 0.0)
-            continue;
-        const float reciprocal = 1.0 / determinant;
-        const float3 s = instanceRay.origin - vertex;
-        const float u = dot(s, p) * reciprocal;
-        if (u < 0.0 || u > 1.0)
-            continue;
-        const float3 q = cross(s, edge1);
-        const float v = dot(instanceRay.direction, q) * reciprocal;
-        if (v < 0.0 || u + v > 1.0)
-            continue;
-        const float t = dot(edge2, q) * reciprocal;
-        if (t < ray.TMin || t > traversal.tMax)
-            continue;
-        const bool frontFace = (determinant > 0.0) != ((instanceFlags & noorrhi_instance_front_counter_clockwise) != 0);
-        if ((instanceFlags & noorrhi_instance_cull_disable) == 0) {
-            if ((flags & RAY_FLAG_CULL_BACK_FACING_TRIANGLES) != 0 && !frontFace)
+        float t;
+        float u;
+        float v;
+        bool frontFace;
+        bool opaque;
+        //! A deformed triangle meets the ray at its place at the time; both kinds share one filter call, which the compiler inlines.
+        if (any(instanceRay.deform != 0)) {
+            NoorRHIDeformedHit found;
+            if (!noorrhi_intersect_deformed(noorrhi_pointer_at<uint4>(instanceRay.deform), word1.w, word0.w, instanceRay.time, instanceRay.origin,
+                                            instanceRay.direction, ray.TMin, traversal.tMax, flags, instanceFlags, found))
                 continue;
-            if ((flags & RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) != 0 && frontFace)
-                continue;
-        }
-        bool opaque = (word2.w & 1u) != 0;
-        if ((instanceFlags & noorrhi_instance_force_opaque) != 0)
-            opaque = true;
-        if ((instanceFlags & noorrhi_instance_force_no_opaque) != 0)
-            opaque = false;
-        if ((flags & RAY_FLAG_FORCE_OPAQUE) != 0)
-            opaque = true;
-        if ((flags & RAY_FLAG_FORCE_NON_OPAQUE) != 0)
-            opaque = false;
-        if ((flags & RAY_FLAG_CULL_OPAQUE) != 0 && opaque)
-            continue;
-        if ((flags & RAY_FLAG_CULL_NON_OPAQUE) != 0 && !opaque)
+            t = found.t;
+            u = found.barycentrics.x;
+            v = found.barycentrics.y;
+            frontFace = found.frontFace;
+            opaque = found.opaque;
+        } else if (!noorrhi_static_triangle(triangle, word0, word1, instanceRay, ray, flags, instanceFlags, traversal.tMax, t, u, v, frontFace, opaque))
             continue;
         NoorRHICandidate candidate;
         candidate.t = t;
@@ -372,9 +737,11 @@ float3 noorrhi_inverse(float3 direction) {
     return 1.0 / float3(noorrhi_safe(direction.x), noorrhi_safe(direction.y), noorrhi_safe(direction.z));
 }
 
-bool noorrhi_traverse<F : INoorRHIHitFilter>(AccelerationStructureHandle scene, uint flags, uint mask, RayDesc ray, inout F filter,
+//! Without a time, the instances that move or deform are skipped.
+bool noorrhi_traverse<F : INoorRHIHitFilter>(AccelerationStructureHandle scene, uint flags, uint mask, RayDesc ray, float time, bool timed, inout F filter,
                                              out NoorRHICandidate hit) {
     const Ptr<uint4> tlas = noorrhi_words(scene.low, scene.high);
+    const Ptr<uint4> motion = noorrhi_pointer_at<uint4>(tlas[3].xy);
     const Ptr<uint4> tlasNodes = tlas + 4u;
     const Ptr<uint4> instances = tlas + (tlas[0].z >> 4);
     const float3 worldInverse = noorrhi_inverse(ray.Direction);
@@ -404,8 +771,25 @@ bool noorrhi_traverse<F : INoorRHIHitFilter>(AccelerationStructureHandle scene, 
                 if (((instanceRay.info.z >> 24) & mask) == 0)
                     continue;
                 instanceRay.item = item;
+                instanceRay.deform = uint2(0);
+                instanceRay.time = time;
                 instanceRay.origin = noorrhi_transform_point(instance, ray.Origin);
                 instanceRay.direction = noorrhi_transform_vector(instance, ray.Direction);
+                if (((instanceRay.info.w >> 24) & noorrhi_instance_motion) != 0) {
+                    if (!timed)
+                        continue;
+                    const Ptr<uint4> record = motion + (instanceRay.info.w & 0x00ffffffu) * 2;
+                    const uint4 recordInfo = record[0];
+                    instanceRay.info.w = (instanceRay.info.w & 0xff000000u) | recordInfo.w;
+                    instanceRay.deform = record[1].zw;
+                    if (recordInfo.y != 0) {
+                        const Ptr<uint4> keys = motion + recordInfo.x;
+                        const float3x4 worldToObject =
+                            invertAffine(interpolateMotion(noorrhi_pointer_at<MotionKey>(uint2(keys.low, keys.high)), recordInfo.y, time));
+                        instanceRay.origin = mul(worldToObject, float4(ray.Origin, 1.0));
+                        instanceRay.direction = mul(worldToObject, float4(ray.Direction, 0.0));
+                    }
+                }
                 instanceRay.inverse = noorrhi_inverse(instanceRay.direction);
                 instanceRay.octant = (instanceRay.direction.x < 0.0 ? 1u : 0u) | (instanceRay.direction.y < 0.0 ? 2u : 0u)
                                      | (instanceRay.direction.z < 0.0 ? 4u : 0u);
@@ -452,7 +836,17 @@ public bool traceRayInline(AccelerationStructureHandle scene, uint flags, uint m
     hit = {};
     NoorRHIAcceptAll filter;
     NoorRHICandidate candidate;
-    if (!noorrhi_traverse(scene, flags, mask, ray, filter, candidate))
+    if (!noorrhi_traverse(scene, flags, mask, ray, 0.0, false, filter, candidate))
+        return false;
+    hit = noorrhi_ray_hit(candidate);
+    return true;
+}
+
+public bool traceRayInline(AccelerationStructureHandle scene, uint flags, uint mask, RayDesc ray, float time, out RayHit hit) {
+    hit = {};
+    NoorRHIAcceptAll filter;
+    NoorRHICandidate candidate;
+    if (!noorrhi_traverse(scene, flags, mask, ray, time, true, filter, candidate))
         return false;
     hit = noorrhi_ray_hit(candidate);
     return true;
@@ -463,7 +857,20 @@ public bool traceRayInline<F : IHitFilter>(AccelerationStructureHandle scene, ui
     NoorRHIPublicFilter<F> adapter;
     adapter.inner = filter;
     NoorRHICandidate candidate;
-    const bool found = noorrhi_traverse(scene, flags, mask, ray, adapter, candidate);
+    const bool found = noorrhi_traverse(scene, flags, mask, ray, 0.0, false, adapter, candidate);
+    filter = adapter.inner;
+    if (!found)
+        return false;
+    hit = noorrhi_ray_hit(candidate);
+    return true;
+}
+
+public bool traceRayInline<F : IHitFilter>(AccelerationStructureHandle scene, uint flags, uint mask, RayDesc ray, float time, inout F filter, out RayHit hit) {
+    hit = {};
+    NoorRHIPublicFilter<F> adapter;
+    adapter.inner = filter;
+    NoorRHICandidate candidate;
+    const bool found = noorrhi_traverse(scene, flags, mask, ray, time, true, adapter, candidate);
     filter = adapter.inner;
     if (!found)
         return false;
@@ -588,7 +995,7 @@ public void traceRay<P : IRayPayload>(AccelerationStructureHandle scene, uint fl
     filter.offset = hitGroupOffset;
     filter.stride = hitGroupStride;
     NoorRHICandidate candidate;
-    const bool found = noorrhi_traverse(scene, flags, mask, ray, filter, candidate);
+    const bool found = noorrhi_traverse(scene, flags, mask, ray, 0.0, false, filter, candidate);
     payload = filter.payload;
     if (found) {
         if ((flags & RAY_FLAG_SKIP_CLOSEST_HIT_SHADER) != 0)

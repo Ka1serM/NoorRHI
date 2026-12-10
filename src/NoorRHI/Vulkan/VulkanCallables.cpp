@@ -1,4 +1,5 @@
 #include <format>
+#include <vector>
 
 #include "NoorRHI/Core/Backend.h"
 #include "NoorRHI/Shaders/SpirvModule.h"
@@ -10,11 +11,12 @@ std::expected<std::vector<std::byte>, Error> linkFunctions(const std::span<const
     SpirvModule module;
     if (std::expected<void, Error> read = module.read({reinterpret_cast<const std::uint32_t*>(code.data()), code.size() / 4}); !read)
         return std::unexpected(std::move(read.error()));
-    for (const LinkedFunction& function : functions) {
-        const std::span<const std::uint32_t> donor{reinterpret_cast<const std::uint32_t*>(function.donor.data()), function.donor.size() / 4};
-        if (std::expected<void, Error> added = module.addFunction(function.name, donor, function.donorName); !added)
-            return fail(added.error().code, std::format("linking {}: {}", function.donorName, added.error().message));
-    }
+    std::vector<SpirvModule::AddedFunction> added;
+    added.reserve(functions.size());
+    for (const LinkedFunction& function : functions)
+        added.push_back({function.name, {reinterpret_cast<const std::uint32_t*>(function.donor.data()), function.donor.size() / 4}, function.donorName});
+    if (std::expected<void, Error> linked = module.addFunctions(added); !linked)
+        return std::unexpected(std::move(linked.error()));
     if (std::expected<void, Error> written = module.writeSwitch(stub, callees); !written)
         return std::unexpected(std::move(written.error()));
     const std::vector<std::uint32_t> words = module.write();
