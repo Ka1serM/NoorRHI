@@ -160,18 +160,48 @@ struct CompileState {
     std::optional<Error> error;
 };
 
+//! What a pipeline file is valid for: the pipeline cache UUID of the driver and the device.
+struct PipelineIdentity {
+    std::array<std::uint8_t, VK_UUID_SIZE> driver{};
+    std::uint32_t vendorId = 0;
+    std::uint32_t deviceId = 0;
+};
+
+PipelineIdentity getPipelineIdentity(const vk::PhysicalDeviceProperties& properties);
+
+//! The pipeline cache of ray tracing pipelines and of the libraries that use the device, in one file of NoorRHI's own layout.
 class PipelineCache {
 public:
-    std::expected<void, Error> open(vk::Device device, const std::filesystem::path& directory);
+    std::expected<void, Error> open(vk::Device device, const std::filesystem::path& directory, const PipelineIdentity& identity);
     std::expected<void, Error> save();
     vk::PipelineCache getHandle() const { return *cache; }
 
 private:
     vk::Device device;
+    PipelineIdentity identity;
     std::filesystem::path path;
-    std::uint64_t writerId = 0;
     std::mutex saveMutex;
     vk::UniquePipelineCache cache;
+};
+
+//! Compute and graphics pipelines on disk, a checked file each, by driver: kept ones stay while used, passing ones share a bounded space.
+class PipelineStore {
+public:
+    //! Makes a pipeline with the cache and the creation feedback, a vk::PipelineCreationFeedbackCreateInfo to chain, or null.
+    using Create = std::function<std::expected<vk::Pipeline, Error>(vk::PipelineCache, const vk::PipelineCreationFeedbackCreateInfo*)>;
+
+    std::expected<void, Error> open(vk::Device device, const std::filesystem::path& directory, const PipelineIdentity& identity);
+    //! Makes the pipeline of key from its file where the driver finds it there, else compiles it and writes the file.
+    std::expected<vk::Pipeline, Error> create(std::uint64_t key, bool keep, const Create& create) const;
+    //! Drops the pipelines unused for long, the oldest passing ones past the bound, and files that writers left unfinished.
+    void evict() const;
+
+private:
+    vk::Device device;
+    PipelineIdentity identity;
+    std::filesystem::path root;
+    std::filesystem::path kept;
+    std::filesystem::path passing;
 };
 
 struct VulkanCommandList;
@@ -255,6 +285,7 @@ struct VulkanDevice final : Device, std::enable_shared_from_this<VulkanDevice> {
     SlotAllocator textureSlots;
     SlotAllocator samplerSlots;
     std::optional<PipelineCache> pipelineCache;
+    std::optional<PipelineStore> pipelineStore;
     std::mutex rayTracingCompileMutex;
 
     std::mutex mutex;

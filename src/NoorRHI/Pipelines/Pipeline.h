@@ -34,6 +34,8 @@ struct Shader {
     std::uint32_t fallbackIndex = 0;
     //! The binding kinds of each ParameterBlock of the module, in the order of declaration.
     std::array<std::span<const BindingKind>, maxBindGroups> groups{};
+    //! Whether the disk keeps the compiled pipeline while it is in use; a pipeline of passing code, as one scene's, shares a bounded space with others.
+    bool keepsPipeline = true;
 
     std::span<const std::byte> getCode(const bool hardwareRayTracing, const bool cooperativeMatrices) const {
         return code[static_cast<std::size_t>(hardwareRayTracing) | static_cast<std::size_t>(cooperativeMatrices) << 1];

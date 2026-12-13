@@ -1,5 +1,7 @@
 #include <array>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +10,7 @@
 #include <iterator>
 #include <limits>
 #include <random>
+#include <type_traits>
 
 #include "NoorRHI/Present/Swapchain.h"
 #include "NoorRHI/Vulkan/Vulkan.h"
@@ -267,23 +270,176 @@ void recordImageBarrier(const vk::CommandBuffer commands, const vk::Image image,
     commands.pipelineBarrier2(vk::DependencyInfo().setImageMemoryBarriers(barrier));
 }
 
-std::expected<void, Error> PipelineCache::open(const vk::Device owner, const std::filesystem::path& directory) {
+namespace {
+
+//! The first bytes of a NoorRHI pipeline file; a new version of the layout changes the version, so older files are rebuilt.
+constexpr std::array<char, 8> pipelineFileMagic{'N', 'R', 'H', 'I', 'P', 'I', 'P', 'E'};
+constexpr std::uint32_t pipelineFileVersion = 1;
+
+//! The header before the driver's data; a short file, another device or driver, or a wrong checksum makes the pipeline compile and overwrite it.
+struct PipelineFileHeader {
+    std::array<char, 8> magic = pipelineFileMagic;
+    std::uint32_t version = pipelineFileVersion;
+    std::uint32_t headerBytes = sizeof(PipelineFileHeader);
+    std::array<std::uint8_t, VK_UUID_SIZE> driver{};
+    std::uint32_t vendorId = 0;
+    std::uint32_t deviceId = 0;
+    std::uint64_t key = 0;
+    std::uint64_t dataBytes = 0;
+    std::uint64_t checksum = 0;
+};
+static_assert(std::is_trivially_copyable_v<PipelineFileHeader>);
+
+//! The header that Vulkan puts at the start of pipeline cache data, VkPipelineCacheHeaderVersionOne.
+struct DriverCacheHeader {
+    std::uint32_t headerBytes;
+    std::uint32_t version;
+    std::uint32_t vendorId;
+    std::uint32_t deviceId;
+    std::array<std::uint8_t, VK_UUID_SIZE> driver;
+};
+
+//! A 64-bit hash of the data, eight bytes per step.
+std::uint64_t checksumOf(const std::span<const std::uint8_t> data) {
+    std::uint64_t hash = 0x9e3779b97f4a7c15ull ^ data.size();
+    std::size_t at = 0;
+    for (; at + 8 <= data.size(); at += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, data.data() + at, 8);
+        hash = (hash ^ word) * 0xff51afd7ed558ccdull;
+        hash ^= hash >> 32;
+    }
+    for (; at < data.size(); ++at)
+        hash = (hash ^ data[at]) * 0x100000001b3ull;
+    hash ^= hash >> 33;
+    hash *= 0xc4ceb9fe1a85ec53ull;
+    return hash ^ (hash >> 33);
+}
+
+enum class PipelineFile : std::uint8_t { Missing, Valid, Corrupt };
+
+struct PipelineFileData {
+    PipelineFile state = PipelineFile::Missing;
+    std::vector<std::uint8_t> data;
+};
+
+//! Reads the driver's data of a pipeline file; a corrupt file gives no data, so the pipeline compiles from nothing and overwrites it.
+PipelineFileData readPipelineFile(const std::filesystem::path& path, const PipelineIdentity& identity, const std::uint64_t key,
+                                  const std::size_t maxBytes = std::numeric_limits<std::size_t>::max()) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file)
+        return {};
+    const std::streamoff end = file.tellg();
+    PipelineFileHeader header;
+    if (end < static_cast<std::streamoff>(sizeof(header)) || !file.seekg(0) || !file.read(reinterpret_cast<char*>(&header), sizeof(header)))
+        return {PipelineFile::Corrupt, {}};
+    const std::uint64_t bytes = static_cast<std::uint64_t>(end) - sizeof(header);
+    if (header.magic != pipelineFileMagic || header.version != pipelineFileVersion || header.headerBytes != sizeof(header) || header.driver != identity.driver
+        || header.vendorId != identity.vendorId || header.deviceId != identity.deviceId || header.key != key || header.dataBytes != bytes
+        || bytes < sizeof(DriverCacheHeader) || bytes > maxBytes)
+        return {PipelineFile::Corrupt, {}};
+    std::vector<std::uint8_t> data(static_cast<std::size_t>(bytes));
+    if (!file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())) || checksumOf(data) != header.checksum)
+        return {PipelineFile::Corrupt, {}};
+    DriverCacheHeader driverHeader;
+    std::memcpy(&driverHeader, data.data(), sizeof(driverHeader));
+    if (driverHeader.headerBytes < sizeof(driverHeader) || driverHeader.headerBytes > data.size()
+        || driverHeader.version != static_cast<std::uint32_t>(vk::PipelineCacheHeaderVersion::eOne) || driverHeader.vendorId != identity.vendorId
+        || driverHeader.deviceId != identity.deviceId || driverHeader.driver != identity.driver)
+        return {PipelineFile::Corrupt, {}};
+    return {PipelineFile::Valid, std::move(data)};
+}
+
+//! Writes beside the file and renames over it, so that a reader in another process sees the old file or the whole new one.
+std::expected<void, Error> writePipelineFile(const std::filesystem::path& path, const PipelineIdentity& identity, const std::uint64_t key,
+                                             const std::span<const std::uint8_t> data) {
+    static std::atomic<std::uint64_t> counter{std::random_device{}()};
+    PipelineFileHeader header;
+    header.driver = identity.driver;
+    header.vendorId = identity.vendorId;
+    header.deviceId = identity.deviceId;
+    header.key = key;
+    header.dataBytes = data.size();
+    header.checksum = checksumOf(data);
+    const std::filesystem::path partial = path.string() + "." + std::to_string(counter++) + ".partial";
+    std::error_code error;
+    {
+        std::ofstream file(partial, std::ios::binary | std::ios::trunc);
+        file.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        file.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+        file.close();
+        if (!file) {
+            std::filesystem::remove(partial, error);
+            return fail(ErrorCode::InvalidState, "cannot write the pipeline file " + partial.string());
+        }
+    }
+    std::filesystem::rename(partial, path, error);
+    if (error) {
+        const std::string message = error.message();
+        std::filesystem::remove(partial, error);
+        return fail(ErrorCode::InvalidState, "cannot replace the pipeline file " + path.string() + ": " + message);
+    }
+    return {};
+}
+
+//! The pipeline cache of data, or an empty one when the driver refuses the data.
+std::expected<vk::UniquePipelineCache, Error> createCache(const vk::Device device, const std::span<const std::uint8_t> data) {
+    if (!data.empty()) {
+        vk::ResultValue<vk::UniquePipelineCache> filled = device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo({}, data.size(), data.data()));
+        if (filled.result == vk::Result::eSuccess)
+            return std::move(filled.value);
+    }
+    return checkVulkan(device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo()), "vkCreatePipelineCache");
+}
+
+//! A kept pipeline unused this long is from an older build of its shaders; a folder of another driver unused this long is of a driver that has gone.
+constexpr std::chrono::hours keptUnused{24 * 90};
+//! The passing pipelines past this size lose the least recently used down to the lower size.
+constexpr std::uintmax_t passingBytes = std::uintmax_t{2} << 30;
+constexpr std::uintmax_t passingKeptBytes = std::uintmax_t{3} << 29;
+//! A partial file this old has a writer that ended before the rename.
+constexpr std::chrono::hours partialAge{1};
+//! The file in each driver folder whose time is when a device last opened it.
+constexpr std::string_view usedMarker = "used";
+
+std::string toHex(const std::span<const std::uint8_t> bytes) {
+    std::string text;
+    for (const std::uint8_t byte : bytes)
+        text += std::format("{:02x}", byte);
+    return text;
+}
+
+void touch(const std::filesystem::path& path) {
+    std::error_code error;
+    std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now(), error);
+}
+
+bool isPartial(const std::filesystem::path& path) {
+    return path.extension() == ".partial";
+}
+
+}
+
+PipelineIdentity getPipelineIdentity(const vk::PhysicalDeviceProperties& properties) {
+    PipelineIdentity identity;
+    std::ranges::copy(properties.pipelineCacheUUID, identity.driver.begin());
+    identity.vendorId = properties.vendorID;
+    identity.deviceId = properties.deviceID;
+    return identity;
+}
+
+std::expected<void, Error> PipelineCache::open(const vk::Device owner, const std::filesystem::path& directory, const PipelineIdentity& deviceIdentity) {
     device = owner;
+    identity = deviceIdentity;
     path = directory / "pipeline.cache";
-    writerId = std::random_device{}();
     std::error_code error;
     std::filesystem::create_directories(directory, error);
     if (error)
         return fail(ErrorCode::InvalidArgument, "cannot create the pipeline cache folder " + directory.string() + ": " + error.message());
     //! The driver adds every new pipeline to the file, so it starts again empty past this size, which keeps the reads and writes short.
     constexpr std::size_t maxBytes = std::size_t{256} << 20;
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    const std::size_t bytes = file ? static_cast<std::size_t>(file.tellg()) : 0;
-    std::vector<char> data(bytes <= maxBytes ? bytes : 0);
-    if (!file.seekg(0).read(data.data(), static_cast<std::streamsize>(data.size())))
-        data.clear();
-    std::expected<vk::UniquePipelineCache, Error> created =
-        checkVulkan(device.createPipelineCacheUnique(vk::PipelineCacheCreateInfo({}, data.size(), data.data())), "vkCreatePipelineCache");
+    const PipelineFileData file = readPipelineFile(path, identity, 0, maxBytes);
+    std::expected<vk::UniquePipelineCache, Error> created = createCache(device, file.data);
     if (!created)
         return std::unexpected(std::move(created.error()));
     cache = std::move(*created);
@@ -295,18 +451,118 @@ std::expected<void, Error> PipelineCache::save() {
     std::expected<std::vector<std::uint8_t>, Error> data = checkVulkan(device.getPipelineCacheData(*cache), "vkGetPipelineCacheData");
     if (!data)
         return std::unexpected(std::move(data.error()));
-    const std::filesystem::path partial = path.string() + "." + std::to_string(writerId) + ".partial";
-    {
-        std::ofstream file(partial, std::ios::binary | std::ios::trunc);
-        file.write(reinterpret_cast<const char*>(data->data()), static_cast<std::streamsize>(data->size()));
-        if (!file)
-            return fail(ErrorCode::InvalidState, "cannot write the pipeline cache file " + partial.string());
-    }
+    return writePipelineFile(path, identity, 0, *data);
+}
+
+std::expected<void, Error> PipelineStore::open(const vk::Device owner, const std::filesystem::path& directory, const PipelineIdentity& deviceIdentity) {
+    device = owner;
+    identity = deviceIdentity;
+    root = directory / "pipelines";
+    const std::filesystem::path folder = root / toHex(identity.driver);
+    kept = folder / "kept";
+    passing = folder / "passing";
     std::error_code error;
-    std::filesystem::rename(partial, path, error);
+    std::filesystem::create_directories(kept, error);
+    if (!error)
+        std::filesystem::create_directories(passing, error);
     if (error)
-        return fail(ErrorCode::InvalidState, "cannot replace the pipeline cache file " + path.string() + ": " + error.message());
+        return fail(ErrorCode::InvalidArgument, "cannot create the pipeline folder " + folder.string() + ": " + error.message());
+    std::ofstream(folder / usedMarker, std::ios::app);
+    touch(folder / usedMarker);
     return {};
+}
+
+std::expected<vk::Pipeline, Error> PipelineStore::create(const std::uint64_t key, const bool keep, const Create& create) const {
+    const std::filesystem::path path = (keep ? kept : passing) / std::format("{:016x}.pipeline", key);
+    const PipelineFileData file = readPipelineFile(path, identity, key);
+    std::expected<vk::UniquePipelineCache, Error> cache = createCache(device, file.data);
+    if (!cache)
+        return create(vk::PipelineCache{}, nullptr);
+    vk::PipelineCreationFeedback feedback;
+    const vk::PipelineCreationFeedbackCreateInfo feedbackInfo(&feedback);
+    std::expected<vk::Pipeline, Error> pipeline = create(**cache, &feedbackInfo);
+    if (!pipeline)
+        return pipeline;
+    //! The driver tells whether the file held the pipeline; a driver that does not tell trusts a valid file.
+    const bool told = static_cast<bool>(feedback.flags & vk::PipelineCreationFeedbackFlagBits::eValid);
+    const bool hit = told ? static_cast<bool>(feedback.flags & vk::PipelineCreationFeedbackFlagBits::eApplicationPipelineCacheHit)
+                          : file.state == PipelineFile::Valid;
+    if (hit) {
+        touch(path);
+        return pipeline;
+    }
+    //! A missing, corrupt or stale file gets the pipeline compiled now.
+    std::expected<std::vector<std::uint8_t>, Error> data = checkVulkan(device.getPipelineCacheData(**cache), "vkGetPipelineCacheData");
+    if (data && !data->empty())
+        static_cast<void>(writePipelineFile(path, identity, key, *data));
+    return pipeline;
+}
+
+void PipelineStore::evict() const {
+    using Clock = std::filesystem::file_time_type::clock;
+    const auto now = Clock::now();
+    std::error_code error;
+    struct Entry {
+        std::filesystem::path path;
+        std::filesystem::file_time_type time;
+        std::uintmax_t size = 0;
+    };
+    std::vector<Entry> passingEntries;
+    std::uintmax_t passingTotal = 0;
+    const auto scan = [&](const std::filesystem::path& folder, const bool isKept) {
+        for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error)) {
+            std::error_code fileError;
+            const std::filesystem::file_time_type time = it->last_write_time(fileError);
+            if (fileError)
+                continue;
+            if (isPartial(it->path())) {
+                if (now - time > partialAge)
+                    std::filesystem::remove(it->path(), fileError);
+                continue;
+            }
+            if (isKept) {
+                if (now - time > keptUnused)
+                    std::filesystem::remove(it->path(), fileError);
+                continue;
+            }
+            const std::uintmax_t size = it->file_size(fileError);
+            if (fileError)
+                continue;
+            passingEntries.push_back({it->path(), time, size});
+            passingTotal += size;
+        }
+        error.clear();
+    };
+    scan(kept, true);
+    scan(passing, false);
+    if (passingTotal > passingBytes) {
+        std::ranges::sort(passingEntries, {}, &Entry::time);
+        for (const Entry& entry : passingEntries) {
+            if (passingTotal <= passingKeptBytes)
+                break;
+            std::error_code fileError;
+            if (std::filesystem::remove(entry.path, fileError))
+                passingTotal -= entry.size;
+        }
+    }
+    //! The folders of other drivers go once no device has opened them for long.
+    const std::filesystem::path current = kept.parent_path();
+    for (std::filesystem::directory_iterator it(root, error), end; !error && it != end; it.increment(error)) {
+        if (!it->is_directory() || it->path() == current)
+            continue;
+        std::error_code fileError;
+        const std::filesystem::file_time_type used = std::filesystem::last_write_time(it->path() / usedMarker, fileError);
+        if (!fileError && now - used > keptUnused)
+            std::filesystem::remove_all(it->path(), fileError);
+    }
+    //! The single cache file of older builds left partial files when a process ended while it wrote.
+    const std::filesystem::path parent = root.parent_path();
+    error.clear();
+    for (std::filesystem::directory_iterator it(parent, error), end; !error && it != end; it.increment(error)) {
+        std::error_code fileError;
+        if (it->is_regular_file(fileError) && isPartial(it->path()) && now - it->last_write_time(fileError) > partialAge && !fileError)
+            std::filesystem::remove(it->path(), fileError);
+    }
 }
 
 VulkanDevice::~VulkanDevice() {
@@ -352,9 +608,14 @@ std::expected<void, Error> VulkanDevice::open(const DeviceConfig& config) {
     if (std::expected<void, Error> created = createDevice(config, probeSurface->get()); !created)
         return created;
     if (!config.pipelineDirectory.empty()) {
+        const PipelineIdentity identity = getPipelineIdentity(physicalDevice.getProperties());
         pipelineCache.emplace();
-        if (std::expected<void, Error> opened = pipelineCache->open(*device, config.pipelineDirectory); !opened)
+        if (std::expected<void, Error> opened = pipelineCache->open(*device, config.pipelineDirectory, identity); !opened)
             return opened;
+        pipelineStore.emplace();
+        if (std::expected<void, Error> opened = pipelineStore->open(*device, config.pipelineDirectory, identity); !opened)
+            return opened;
+        compile([this] { pipelineStore->evict(); });
     }
     if (std::expected<void, Error> created = createMemoryHeaps(); !created)
         return created;

@@ -1,10 +1,14 @@
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <format>
 #include <cstring>
 #include <optional>
 #include <span>
+#include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -189,7 +193,8 @@ std::vector<std::uint32_t> fixCallable(const std::span<const std::byte> code) {
 
 namespace Backend {
 
-std::expected<vk::UniqueShaderModule, Error> createShaderModule(const VulkanDevice& device, const Shader& shader) {
+//! The code of the shader that the device runs: the variant with cooperative matrices where the device has their shapes.
+std::expected<std::span<const std::byte>, Error> selectCode(const VulkanDevice& device, const Shader& shader) {
     const bool rayTracing = device.features.hardwareRayTracing;
     std::span<const std::byte> code = shader.getCode(rayTracing, false);
     if (const std::span<const std::byte> matrices = shader.getCode(rayTracing, true); matrices.data() != code.data()) {
@@ -198,6 +203,43 @@ std::expected<vk::UniqueShaderModule, Error> createShaderModule(const VulkanDevi
         else if (!device.features.subgroups || device.features.minSubgroupSize < 8 || !device.subgroupExtendedTypes)
             return fail(ErrorCode::Unsupported, "cooperative matrices without the extension need subgroups of at least 8 lanes with 16-bit operations");
     }
+    return code;
+}
+
+//! FNV-1a over what makes a pipeline; two pipelines of one key only share a file, as the driver checks its own key of each entry.
+struct PipelineKey {
+    std::uint64_t value = 0xcbf29ce484222325ull;
+
+    void add(const std::span<const std::byte> bytes) {
+        for (const std::byte byte : bytes)
+            value = (value ^ static_cast<std::uint8_t>(byte)) * 0x100000001b3ull;
+    }
+    template <class Value>
+        requires std::is_trivially_copyable_v<Value>
+    void add(const Value& item) {
+        add(std::as_bytes(std::span(&item, 1)));
+    }
+    void add(const std::string_view text) {
+        add(text.size());
+        add(std::as_bytes(std::span(text)));
+    }
+    void add(const Shader& shader, const std::span<const std::byte> code) {
+        add(code.size());
+        add(code);
+        add(shader.entryPoint);
+        add(shader.stage);
+        for (const std::span<const BindingKind> group : shader.groups) {
+            add(group.size());
+            add(std::as_bytes(group));
+        }
+    }
+};
+
+std::expected<vk::UniqueShaderModule, Error> createShaderModule(const VulkanDevice& device, const Shader& shader) {
+    std::expected<std::span<const std::byte>, Error> selected = selectCode(device, shader);
+    if (!selected)
+        return std::unexpected(std::move(selected.error()));
+    const std::span<const std::byte> code = *selected;
     if (code.empty() || code.size() % sizeof(std::uint32_t) != 0 || reinterpret_cast<std::uintptr_t>(code.data()) % alignof(std::uint32_t) != 0)
         return fail(ErrorCode::InvalidShader, "SPIR-V code must be a 4-byte aligned sequence of 32-bit words");
     if (shader.stage == ShaderStage::Callable) {
@@ -227,8 +269,9 @@ void CompileState::finish(Compilation& pipeline, std::expected<void, Error> resu
 void VulkanDevice::compile(std::function<void()> job) {
     std::lock_guard lock(compileMutex);
     if (compileThreads.empty()) {
-        //! The driver compiles one pipeline per thread, so a scene with many kernels takes all cores.
-        const std::uint32_t threads = std::max(std::thread::hardware_concurrency(), 1u);
+        //! One pipeline per thread on all cores; NOORRHI_COMPILE_THREADS sets the count, as 1 to time each pipeline alone.
+        const char* wanted = std::getenv("NOORRHI_COMPILE_THREADS");
+        const std::uint32_t threads = wanted ? std::max(static_cast<std::uint32_t>(std::atoi(wanted)), 1u) : std::max(std::thread::hardware_concurrency(), 1u);
         for (std::uint32_t index = 0; index < threads; ++index)
             compileThreads.emplace_back([this] {
                 std::unique_lock lock(compileMutex);
@@ -267,7 +310,7 @@ VulkanGraphicsPipeline::~VulkanGraphicsPipeline() {
 namespace {
 
 //! Prints the statistics of each executable of a pipeline, as its registers and spills, to stderr.
-void printStatistics(const VulkanDevice& owner, const vk::Pipeline pipeline, const std::string& name) {
+void printStatistics(const VulkanDevice& owner, const vk::Pipeline pipeline, const std::string& name, const std::string& prefix) {
     const vk::ResultValue<std::vector<vk::PipelineExecutablePropertiesKHR>> executables = owner.device->getPipelineExecutablePropertiesKHR({pipeline});
     if (executables.result != vk::Result::eSuccess)
         return;
@@ -275,7 +318,7 @@ void printStatistics(const VulkanDevice& owner, const vk::Pipeline pipeline, con
         const vk::ResultValue<std::vector<vk::PipelineExecutableStatisticKHR>> statistics = owner.device->getPipelineExecutableStatisticsKHR({pipeline, index});
         if (statistics.result != vk::Result::eSuccess)
             continue;
-        std::string line = std::format("[NoorRHI statistics] {}", name);
+        std::string line = std::format("[NoorRHI statistics] {}{}", name, prefix);
         for (const vk::PipelineExecutableStatisticKHR& statistic : statistics.value) {
             const std::string_view label(statistic.name.data());
             switch (statistic.format) {
@@ -296,10 +339,29 @@ std::expected<vk::Pipeline, Error> createComputePipeline(const VulkanDevice& own
     const std::string entryPoint(shader.entryPoint);
     const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, **module, entryPoint.c_str());
     const vk::PipelineCreateFlags flags = owner.reportsStatistics ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR : vk::PipelineCreateFlags{};
-    std::expected<vk::Pipeline, Error> pipeline =
-        checkVulkan(owner.device->createComputePipeline(owner.getPipelineCache(true), {flags, stage, layout}), "vkCreateComputePipelines");
-    if (pipeline && owner.reportsStatistics)
-        printStatistics(owner, *pipeline, entryPoint);
+    const auto make = [&](const vk::PipelineCache cache, const vk::PipelineCreationFeedbackCreateInfo* feedback) {
+        vk::ComputePipelineCreateInfo info(flags, stage, layout);
+        info.setPNext(feedback);
+        return checkVulkan(owner.device->createComputePipeline(cache, info), "vkCreateComputePipelines");
+    };
+    const auto start = std::chrono::steady_clock::now();
+    std::expected<vk::Pipeline, Error> pipeline = [&]() -> std::expected<vk::Pipeline, Error> {
+        if (!owner.pipelineStore)
+            return make(owner.getPipelineCache(true), nullptr);
+        std::expected<std::span<const std::byte>, Error> code = selectCode(owner, shader);
+        if (!code)
+            return std::unexpected(std::move(code.error()));
+        PipelineKey key;
+        key.add(std::string_view("compute"));
+        key.add(shader, *code);
+        key.add(static_cast<vk::PipelineCreateFlags::MaskType>(flags));
+        return owner.pipelineStore->create(key.value, shader.keepsPipeline, make);
+    }();
+    if (pipeline && owner.reportsStatistics) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+        const std::span<const std::byte> code = selectCode(owner, shader).value_or(std::span<const std::byte>{});
+        printStatistics(owner, *pipeline, entryPoint, std::format(" | compile ms {} | SPIR-V KB {}", elapsed.count(), code.size() / 1024));
+    }
     return pipeline;
 }
 
@@ -359,7 +421,39 @@ std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& ow
         .setPDynamicState(&dynamic)
         .setLayout(layout)
         .setPNext(&rendering);
-    return checkVulkan(owner.device->createGraphicsPipeline(owner.getPipelineCache(true), info), "vkCreateGraphicsPipelines");
+    const auto make = [&](const vk::PipelineCache cache, const vk::PipelineCreationFeedbackCreateInfo* feedback) {
+        rendering.setPNext(feedback);
+        return checkVulkan(owner.device->createGraphicsPipeline(cache, info), "vkCreateGraphicsPipelines");
+    };
+    if (!owner.pipelineStore)
+        return make(owner.getPipelineCache(true), nullptr);
+    std::expected<std::span<const std::byte>, Error> vertexCode = selectCode(owner, desc.vertex);
+    if (!vertexCode)
+        return std::unexpected(std::move(vertexCode.error()));
+    std::expected<std::span<const std::byte>, Error> fragmentCode = selectCode(owner, desc.fragment);
+    if (!fragmentCode)
+        return std::unexpected(std::move(fragmentCode.error()));
+    PipelineKey key;
+    key.add(std::string_view("graphics"));
+    key.add(desc.vertex, *vertexCode);
+    key.add(desc.fragment, *fragmentCode);
+    const GraphicsState& state = desc.state;
+    key.add(state.cull);
+    key.add(state.frontFace);
+    key.add(state.polygon);
+    key.add(state.depthCompare);
+    key.add(state.depthTest);
+    key.add(state.depthWrite);
+    key.add(state.blend);
+    key.add(state.colorWrite);
+    key.add(state.stencil.compare);
+    key.add(state.stencil.pass);
+    key.add(colorCount);
+    for (std::uint32_t index = 0; index < colorCount; ++index)
+        key.add(colorFormats[index]);
+    key.add(depthFormat);
+    key.add(desc.samples);
+    return owner.pipelineStore->create(key.value, desc.vertex.keepsPipeline && desc.fragment.keepsPipeline, make);
 }
 
 template <class Pipeline>
