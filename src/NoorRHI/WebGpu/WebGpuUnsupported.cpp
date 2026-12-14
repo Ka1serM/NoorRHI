@@ -22,7 +22,7 @@ AccelerationStructureResult buildHardwareBlas(NoorRHI::Device&, std::span<const 
     return failHardwareRayTracing();
 }
 
-AccelerationStructureResult buildHardwareTlas(NoorRHI::Device&, std::span<const InstanceRecord>) {
+AccelerationStructureResult buildHardwareTlas(NoorRHI::Device&, std::span<const InstanceRecord>, const MotionRecords&) {
     return failHardwareRayTracing();
 }
 

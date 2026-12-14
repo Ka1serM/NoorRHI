@@ -50,6 +50,27 @@ noorrhi_add_shaders(AppShaders shaders/Scale.slang)
 target_link_libraries(app PRIVATE AppShaders)
 ```
 
+## Pipeline constants
+
+A switch that a shader tests, such as whether a scene has volumes, is a pipeline constant, not a second compiled copy of the
+shader. A bool with `[vk::constant_id(n)]` becomes a Vulkan specialization constant and a WGSL `override`, and the driver
+or the browser drops the branches that it turns off when the pipeline opens:
+
+```slang
+[vk::constant_id(0)] const bool hasVolumes = false;
+```
+
+`noorrhi_specialize_shader` names the masks that the app opens. Each entry point gets one `NoorRHI::Shader` per mask,
+`<entry>S<mask>`, and all of them share the one module; bit n of the mask sets the constant with id n to true:
+
+```cmake
+noorrhi_specialize_shader(shaders/Scale.slang 1)
+noorrhi_add_shaders(AppShaders shaders/Scale.slang)
+```
+
+Hardware ray tracing and cooperative matrices are the exception: a device without them rejects a module that uses them,
+so a source that uses them compiles one module for each, and `Shader::getCode` picks one.
+
 ## Textures
 
 A shader reads textures through bind groups or through bindless handles. Both work on both backends, and one list can

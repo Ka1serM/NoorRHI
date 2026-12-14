@@ -164,7 +164,7 @@ struct MotionRecords {
 struct AccelerationStructure {
     virtual ~AccelerationStructure() = default;
 
-    virtual std::expected<void, Error> refit() = 0;
+    virtual std::expected<void, Error> refit(std::span<const TriangleGeometry> geometry) = 0;
     virtual std::expected<void, Error> update(std::span<const InstanceRecord> records, const MotionRecords& motion) = 0;
     virtual std::expected<void, Error> update(Ptr<InstanceRecord> records, std::uint32_t count) = 0;
 
@@ -224,6 +224,8 @@ std::expected<InstanceRecord, Error> makeInstanceRecord(const Instance& instance
 //! Gives each instance that moves or deforms a motion record, whose index replaces its shader binding table offset.
 std::expected<MotionRecords, Error> makeMotionRecords(std::span<const Instance> instances, std::span<InstanceRecord> records);
 std::vector<uint4> makeDeformTable(std::span<const TriangleGeometry> geometry);
+//! Whether a refit may take the geometry: the built geometry with only the positions moved, and those only without keys, which the deform table holds.
+std::expected<void, Error> checkRefit(std::span<const TriangleGeometry> built, std::span<const TriangleGeometry> geometry);
 
 AccelerationStructureResult buildHardwareBlas(NoorRHI::Device& device, std::span<const TriangleGeometry> geometry, BuildMode mode);
 AccelerationStructureResult buildHardwareTlas(NoorRHI::Device& device, std::span<const InstanceRecord> records, const MotionRecords& motion);

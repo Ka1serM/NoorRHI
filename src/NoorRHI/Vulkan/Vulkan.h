@@ -67,6 +67,20 @@ std::expected<T, Error> checkVulkan(vk::ResultValue<T>&& result, const std::stri
 struct VulkanDevice;
 std::expected<vk::UniqueShaderModule, Error> createShaderModule(const VulkanDevice& device, const Shader& shader);
 
+//! The bool specialization constants that a shader sets to true; a constant id that the module does not have leaves the pipeline as it is.
+struct Specialization {
+    explicit Specialization(const Shader& shader);
+    Specialization(const Specialization&) = delete;
+    Specialization& operator=(const Specialization&) = delete;
+
+    //! The info for the stage, or null when the shader sets no constant.
+    const vk::SpecializationInfo* get() const { return info.mapEntryCount != 0 ? &info : nullptr; }
+
+    std::array<vk::SpecializationMapEntry, 32> entries;
+    std::array<vk::Bool32, 32> values{};
+    vk::SpecializationInfo info;
+};
+
 enum class MemoryKind : std::uint8_t { Device, Upload, Readback, Image };
 
 struct Allocation {
@@ -497,7 +511,7 @@ struct VulkanCommandList final : CommandList {
 struct VulkanAccelerationStructure final : AccelerationStructure {
     ~VulkanAccelerationStructure() override;
 
-    std::expected<void, Error> refit() override;
+    std::expected<void, Error> refit(std::span<const TriangleGeometry> geometry) override;
     std::expected<void, Error> update(std::span<const InstanceRecord> records, const MotionRecords& motion) override;
     std::expected<void, Error> update(Ptr<InstanceRecord> records, std::uint32_t count) override;
 

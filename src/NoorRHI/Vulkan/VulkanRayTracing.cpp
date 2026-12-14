@@ -45,7 +45,8 @@ struct ShaderGroups {
     std::vector<Backend::ShaderGroup> groups;
     std::vector<vk::UniqueShaderModule> modules;
     std::deque<std::string> entryPoints;
-    std::map<std::tuple<const std::byte*, std::string_view, ShaderStage>, std::uint32_t> stageIndices;
+    std::deque<Backend::Specialization> specializations;
+    std::map<std::tuple<const std::byte*, std::string_view, ShaderStage, std::uint32_t>, std::uint32_t> stageIndices;
     std::optional<Error> error;
 
     std::uint32_t addStage(const Shader& shader, const ShaderStage stage, const vk::ShaderStageFlagBits flag) {
@@ -55,7 +56,7 @@ struct ShaderGroups {
             error = std::move(checked.error());
             return vk::ShaderUnusedKHR;
         }
-        const auto key = std::tuple(shader.getSource(), shader.entryPoint, stage);
+        const auto key = std::tuple(shader.getSource(), shader.entryPoint, stage, shader.specialization);
         if (const auto existing = stageIndices.find(key); existing != stageIndices.end())
             return existing->second;
         std::expected<vk::UniqueShaderModule, Error> module = Backend::createShaderModule(device, shader);
@@ -65,7 +66,8 @@ struct ShaderGroups {
         }
         const auto index = static_cast<std::uint32_t>(stages.size());
         stageIndices.emplace(key, index);
-        stages.emplace_back(vk::PipelineShaderStageCreateFlags{}, flag, **module, entryPoints.emplace_back(shader.entryPoint).c_str());
+        stages.emplace_back(vk::PipelineShaderStageCreateFlags{}, flag, **module, entryPoints.emplace_back(shader.entryPoint).c_str(),
+                            specializations.emplace_back(shader).get());
         modules.push_back(std::move(*module));
         return index;
     }
@@ -438,9 +440,20 @@ std::expected<void, Error> VulkanAccelerationStructure::buildTop(const vk::Build
     return {};
 }
 
-std::expected<void, Error> Backend::VulkanAccelerationStructure::refit() {
+std::expected<void, Error> Backend::VulkanAccelerationStructure::refit(const std::span<const TriangleGeometry> geometry) {
     if (topLevel || !updatable)
         return fail(ErrorCode::InvalidState, "refit needs a BLAS built with BuildMode::Dynamic");
+    if (std::expected<void, Error> checked = checkRefit(sources, geometry); !checked)
+        return checked;
+    for (const TriangleGeometry& item : geometry)
+        if (!device->findBuffer(item.positions.getAddress()))
+            return fail(ErrorCode::InvalidArgument, "the refit positions must be inside a buffer of this device");
+    for (std::size_t index = 0; index < geometry.size(); ++index) {
+        sources[index].positions = geometry[index].positions;
+        //! An update keeps the maxVertex of the build, which bounds the vertices by the memory after the positions of the build.
+        if (geometries[index].geometryType == vk::GeometryTypeKHR::eTriangles)
+            geometries[index].geometry.triangles.vertexData = geometry[index].positions.getAddress();
+    }
     return buildBottom(vk::BuildAccelerationStructureModeKHR::eUpdate, {});
 }
 

@@ -5,6 +5,7 @@
 #include <format>
 #include <optional>
 #include <set>
+#include <span>
 
 namespace NoorRHI {
 
@@ -71,9 +72,9 @@ std::string renameIdentifiers(const std::string_view source, const Lookup& looku
     return result;
 }
 
-enum class ItemKind : std::uint8_t { Function, Struct, Binding, Variable, Constant };
+enum class ItemKind : std::uint8_t { Function, Struct, Binding, Variable, Constant, Override };
 
-//! A global declaration; key is the binding attributes of a binding and the address space of a variable.
+//! A global declaration; key is the binding attributes of a binding, the address space of a variable and the id of an override.
 struct Item {
     ItemKind kind = ItemKind::Function;
     std::string_view name;
@@ -114,6 +115,11 @@ std::vector<Item> parseItems(const std::string_view source) {
             const std::size_t close = rest.find('>');
             item.key = rest.substr(0, close + 1);
             item.name = identifierAt(source, skipSpaces(source, line + close + 1));
+        } else if (rest.starts_with("@id(") && rest.find(") override ") < end - line) {
+            item.kind = ItemKind::Override;
+            const std::size_t close = rest.find(')');
+            item.key = rest.substr(4, close - 4);
+            item.name = identifierAt(source, skipSpaces(source, line + close + 10));
         } else if (rest.starts_with("const ") || rest.starts_with("alias ") || rest.starts_with("override ")) {
             item.kind = ItemKind::Constant;
             item.name = identifierAt(source, skipSpaces(source, line + rest.find(' ')));
@@ -125,6 +131,35 @@ std::vector<Item> parseItems(const std::string_view source) {
         line = end + 1;
     }
     return items;
+}
+
+//! The entry point and the declarations that it and the functions it calls name.
+std::vector<const Item*> findReachable(const std::span<const Item> items, const std::string_view entryPoint) {
+    std::unordered_map<std::string_view, const Item*> named;
+    for (const Item& item : items)
+        named.emplace(item.name, &item);
+    const auto entry = named.find(entryPoint);
+    if (entry == named.end())
+        return {};
+    std::vector<const Item*> reached;
+    std::set<std::string_view> visited{entryPoint};
+    std::vector<const Item*> pending{entry->second};
+    while (!pending.empty()) {
+        const Item* item = pending.back();
+        pending.pop_back();
+        reached.push_back(item);
+        for (std::size_t index = 0; index < item->text.size();) {
+            if (!isIdentifierStart(item->text[index])) {
+                index += isIdentifierPart(item->text[index]) ? identifierAt(item->text, index).size() : 1;
+                continue;
+            }
+            const std::string_view word = identifierAt(item->text, index);
+            index += word.size();
+            if (const auto found = named.find(word); found != named.end() && visited.insert(word).second)
+                pending.push_back(found->second);
+        }
+    }
+    return reached;
 }
 
 std::string_view trim(std::string_view text) {
@@ -426,39 +461,31 @@ std::vector<std::uint32_t> WgslModule::listBindings(const std::uint32_t group) c
 }
 
 std::vector<std::uint32_t> WgslModule::listBindings(const std::uint32_t group, const std::string_view entryPoint) const {
-    const std::vector<Item> items = parseItems(text);
-    std::unordered_map<std::string_view, const Item*> named;
-    for (const Item& item : items)
-        named.emplace(item.name, &item);
-    const auto entry = named.find(entryPoint);
-    if (entry == named.end())
-        return {};
     const std::string suffix = std::format(") @group({})", group);
     std::vector<std::uint32_t> bindings;
-    std::set<std::string_view> visited{entryPoint};
-    std::vector<const Item*> pending{entry->second};
-    while (!pending.empty()) {
-        const Item* item = pending.back();
-        pending.pop_back();
-        if (item->kind == ItemKind::Binding && item->key.substr(item->key.find(')')).starts_with(suffix)) {
-            std::uint32_t binding = 0;
-            const std::string_view number = item->key.substr(9);
-            std::from_chars(number.data(), number.data() + number.size(), binding);
-            bindings.push_back(binding);
-        }
-        for (std::size_t index = 0; index < item->text.size();) {
-            if (!isIdentifierStart(item->text[index])) {
-                index += isIdentifierPart(item->text[index]) ? identifierAt(item->text, index).size() : 1;
-                continue;
-            }
-            const std::string_view word = identifierAt(item->text, index);
-            index += word.size();
-            if (const auto found = named.find(word); found != named.end() && visited.insert(word).second)
-                pending.push_back(found->second);
-        }
+    const std::vector<Item> items = parseItems(text);
+    for (const Item* item : findReachable(items, entryPoint)) {
+        if (item->kind != ItemKind::Binding || !item->key.substr(item->key.find(')')).starts_with(suffix))
+            continue;
+        std::uint32_t binding = 0;
+        const std::string_view number = item->key.substr(9);
+        std::from_chars(number.data(), number.data() + number.size(), binding);
+        bindings.push_back(binding);
     }
     std::ranges::sort(bindings);
     return bindings;
+}
+
+std::vector<std::uint32_t> WgslModule::listOverrides(const std::string_view entryPoint) const {
+    std::vector<std::uint32_t> ids;
+    const std::vector<Item> items = parseItems(text);
+    for (const Item* item : findReachable(items, entryPoint)) {
+        std::uint32_t id = 0;
+        if (item->kind == ItemKind::Override && std::from_chars(item->key.data(), item->key.data() + item->key.size(), id).ec == std::errc())
+            ids.push_back(id);
+    }
+    std::ranges::sort(ids);
+    return ids;
 }
 
 WgslModule::Declaration WgslModule::findDeclaration(const std::uint32_t group, const std::uint32_t binding) const {

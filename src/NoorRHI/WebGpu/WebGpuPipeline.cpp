@@ -1,5 +1,7 @@
 #include <array>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -167,6 +169,25 @@ wgpu::StringView getEntryPoint(const Shader& shader) {
     return {shader.entryPoint.data(), shader.entryPoint.size()};
 }
 
+//! The bool overrides that a specialization sets to true; Dawn refuses a constant that the entry point does not use, so only those get one.
+struct Constants {
+    explicit Constants(const Shader& shader) {
+        if (shader.specialization == 0)
+            return;
+        const std::span<const std::byte> code = shader.getCode(false, false);
+        for (const std::uint32_t id : WgslModule(std::string(reinterpret_cast<const char*>(code.data()), code.size())).listOverrides(shader.entryPoint))
+            if (id < 32 && (shader.specialization >> id & 1u) != 0)
+                keys.push_back(std::to_string(id));
+        for (const std::string& key : keys)
+            entries.push_back({.key = {key.data(), key.size()}, .value = 1.0});
+    }
+    Constants(const Constants&) = delete;
+    Constants& operator=(const Constants&) = delete;
+
+    std::vector<std::string> keys;
+    std::vector<wgpu::ConstantEntry> entries;
+};
+
 template <class Pipeline, class Native>
 void finishCompilation(const std::weak_ptr<Pipeline>& weak, const wgpu::CreatePipelineAsyncStatus status, Native native, const wgpu::StringView message) {
     const std::shared_ptr<Pipeline> pipeline = weak.lock();
@@ -275,6 +296,9 @@ std::expected<std::shared_ptr<ComputePipeline>, Error> openComputePipeline(NoorR
     wgpu::ComputePipelineDescriptor descriptor{.layout = *layout};
     descriptor.compute.module = module->module;
     descriptor.compute.entryPoint = getEntryPoint(shader);
+    const Constants constants(shader);
+    descriptor.compute.constantCount = constants.entries.size();
+    descriptor.compute.constants = constants.entries.data();
     result->compilation.device = owner.shared_from_this();
     std::lock_guard lock(owner.mutex);
 #if defined(__EMSCRIPTEN__)
@@ -331,8 +355,13 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
     std::array<wgpu::ColorTargetState, maxColorTargets> targets{targetOf(desc.colorFormat)};
     for (std::size_t index = 0; index < desc.moreColorFormats.size(); ++index)
         targets[index + 1] = targetOf(desc.moreColorFormats[index]);
-    const wgpu::FragmentState fragmentState{
-        .module = fragment->module, .entryPoint = getEntryPoint(desc.fragment), .targetCount = desc.moreColorFormats.size() + 1, .targets = targets.data()};
+    const Constants fragmentConstants(desc.fragment);
+    const wgpu::FragmentState fragmentState{.module = fragment->module,
+                                            .entryPoint = getEntryPoint(desc.fragment),
+                                            .constantCount = fragmentConstants.entries.size(),
+                                            .constants = fragmentConstants.entries.data(),
+                                            .targetCount = desc.moreColorFormats.size() + 1,
+                                            .targets = targets.data()};
     const StencilState& stencil = desc.state.stencil;
     const wgpu::StencilFaceState stencilFace{.compare = getCompare(stencil.compare), .passOp = getStencilOp(stencil.pass)};
     const wgpu::DepthStencilState depthState{
@@ -354,6 +383,9 @@ std::expected<std::shared_ptr<GraphicsPipeline>, Error> openGraphicsPipeline(Noo
         .fragment = &fragmentState};
     descriptor.vertex.module = vertex->module;
     descriptor.vertex.entryPoint = getEntryPoint(desc.vertex);
+    const Constants vertexConstants(desc.vertex);
+    descriptor.vertex.constantCount = vertexConstants.entries.size();
+    descriptor.vertex.constants = vertexConstants.entries.data();
     auto result = std::make_shared<WebGpuGraphicsPipeline>();
     setTarget(*result, desc);
     result->pools = pools;

@@ -83,8 +83,8 @@ public:
     [[nodiscard]] std::expected<void, Error> build(Device& device, std::span<const TriangleGeometry> geometry, BuildMode mode = BuildMode::Dynamic);
     [[nodiscard]] std::expected<void, Error> build(Device& device, std::span<const Instance> instances);
     [[nodiscard]] std::expected<void, Error> build(Device& device, Ptr<InstanceRecord> records, std::uint32_t count);
-    //! Without instances, it refits the triangles of a dynamic BLAS after their positions change.
-    [[nodiscard]] std::expected<void, Error> update();
+    //! Refits a dynamic BLAS after its triangles move: the geometry of its build, whose positions may be in another buffer of the same size.
+    [[nodiscard]] std::expected<void, Error> update(std::span<const TriangleGeometry> geometry);
     [[nodiscard]] std::expected<void, Error> update(std::span<const Instance> instances);
     [[nodiscard]] std::expected<void, Error> update(Ptr<InstanceRecord> records, std::uint32_t count);
 

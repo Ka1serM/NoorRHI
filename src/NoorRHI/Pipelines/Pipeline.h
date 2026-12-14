@@ -36,6 +36,8 @@ struct Shader {
     std::array<std::span<const BindingKind>, maxBindGroups> groups{};
     //! Whether the disk keeps the compiled pipeline while it is in use; a pipeline of passing code, as one scene's, shares a bounded space with others.
     bool keepsPipeline = true;
+    //! Bit n sets the bool specialization constant with id n, a WGSL override, to true when a compute pipeline opens; the others keep their defaults.
+    std::uint32_t specialization = 0;
 
     std::span<const std::byte> getCode(const bool hardwareRayTracing, const bool cooperativeMatrices) const {
         return code[static_cast<std::size_t>(hardwareRayTracing) | static_cast<std::size_t>(cooperativeMatrices) << 1];

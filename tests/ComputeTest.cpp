@@ -11,6 +11,7 @@
 #include "Count.slang.h"
 #include "Raster.h"
 #include "Raster.slang.h"
+#include "Specialized.slang.h"
 #include "StorageImage.h"
 #include "StorageImage.slang.h"
 #include "Test.h"
@@ -263,4 +264,41 @@ TEST_CASE("dispatch counts threads and argument structs have the GPU layout") {
     REQUIRE_OK(result.download(sums));
     CHECK(std::all_of(sums.begin(), sums.begin() + count, [](const float value) { return value == 2.0f; }));
     CHECK(sums[count] == 0.0f);
+}
+
+TEST_CASE("pipeline constants specialize one module") {
+    Device* device = Test::getDevice();
+    REQUIRE(device);
+    constexpr std::uint32_t count = 100;
+    std::vector<float> a(count);
+    std::vector<float> b(count);
+    std::iota(a.begin(), a.end(), 0.0f);
+    std::iota(b.begin(), b.end(), 1000.0f);
+    Buffer<float> first;
+    Buffer<float> second;
+    Buffer<float> result;
+    REQUIRE_OK(first.open(*device, count));
+    REQUIRE_OK(second.open(*device, count));
+    REQUIRE_OK(result.open(*device, count));
+    REQUIRE_OK(first.upload(a));
+    REQUIRE_OK(second.upload(b));
+    REQUIRE(Specialized::mainS5.getCode(false, false).data() == Specialized::main.getCode(false, false).data());
+    struct Case {
+        const Shader* shader;
+        float scale;
+        float sign;
+    };
+    //! Mask 7 sets bit 1 too, which names no constant of the module.
+    for (const Case& item : {Case{&Specialized::main, 1.0f, 1.0f}, Case{&Specialized::mainS1, 2.0f, 1.0f}, Case{&Specialized::mainS4, 1.0f, -1.0f},
+                             Case{&Specialized::mainS5, 2.0f, -1.0f}, Case{&Specialized::mainS7, 2.0f, -1.0f}}) {
+        ComputePipeline pipeline;
+        REQUIRE_OK(pipeline.open(*device, *item.shader));
+        CommandList list(*device);
+        list.dispatch(pipeline, {count}, Add::Arguments{first.getPtr(), second.getPtr(), result.getPtr(), count});
+        REQUIRE_OK(Test::execute(*device, std::move(list)));
+        std::vector<float> values(count);
+        REQUIRE_OK(result.download(values));
+        for (std::uint32_t index = 0; index < count; ++index)
+            REQUIRE(values[index] == item.sign * (a[index] + item.scale * b[index]));
+    }
 }

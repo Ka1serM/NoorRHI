@@ -130,6 +130,9 @@ conflict yourself.
   PascalCase.
 - Shaders are Slang. A shader that uses only `Ptr<T>` and the texture handles
   of `src/NoorRHI/Shaders/NoorRHI.slang` compiles for both backends.
+- A shader switch is a pipeline constant (`[vk::constant_id(n)] const bool`
+  and `noorrhi_specialize_shader`), never a source compiled once for each
+  value with defines; every compiled copy is embedded in the executable.
 - Build and repository tools go into the top-level `tools/` folder, not into a
   plugin or module folder.
 - Activate the pre-commit hook once in each clone:

@@ -167,9 +167,13 @@ private:
 };
 
 struct SoftwareAccelerationStructure final : Backend::AccelerationStructure {
-    std::expected<void, Error> refit() override {
+    std::expected<void, Error> refit(const std::span<const TriangleGeometry> refitted) override {
         if (layout.topLevel || mode != BuildMode::Dynamic)
             return fail(ErrorCode::InvalidState, "refit needs a BLAS built with BuildMode::Dynamic");
+        if (std::expected<void, Error> checked = Backend::checkRefit(geometry, refitted); !checked)
+            return checked;
+        for (std::size_t index = 0; index < geometry.size(); ++index)
+            geometry[index].positions = refitted[index].positions;
         BuildRecorder recorder(device);
         recordGather(recorder);
         recordClusters(recorder);
@@ -585,6 +589,9 @@ RayTracingPipelineResult openSoftwarePipeline(NoorRHI::Device& device, const std
                     program->source = shader;
                 if (shader.getSource() != program->source.getSource())
                     return fail(ErrorCode::InvalidArgument, "the shaders of a software ray tracing pipeline must come from one Slang source");
+                if (shader.specialization != program->source.specialization)
+                    return fail(ErrorCode::InvalidArgument,
+                                "the shaders of a software ray tracing pipeline run as one kernel, so they need one specialization");
             }
         for (const Shader& shader : desc.raygen)
             program->raygenNames.push_back(shader.entryPoint);
@@ -610,8 +617,11 @@ RayTracingPipelineResult openSoftwarePipeline(NoorRHI::Device& device, const std
         }
         if (source[2].data() == source[0].data())
             code[2] = code[0];
-        const Shader kernelShader{
-            .code = {code[0], code[0], code[2], code[2]}, .entryPoint = kernelName, .stage = ShaderStage::Compute, .threadGroupSize = raygenGroupSize};
+        const Shader kernelShader{.code = {code[0], code[0], code[2], code[2]},
+                                  .entryPoint = kernelName,
+                                  .stage = ShaderStage::Compute,
+                                  .threadGroupSize = raygenGroupSize,
+                                  .specialization = program->source.specialization};
         NoorRHI::ComputePipeline& kernel = program->raygenKernels.emplace_back();
         if (std::expected<void, Error> opened = background ? kernel.openAsync(device, kernelShader) : kernel.open(device, kernelShader); !opened)
             return std::unexpected(std::move(opened.error()));

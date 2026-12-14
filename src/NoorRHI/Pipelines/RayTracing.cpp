@@ -240,6 +240,23 @@ std::vector<uint4> makeDeformTable(const std::span<const TriangleGeometry> geome
     return table;
 }
 
+std::expected<void, Error> checkRefit(const std::span<const TriangleGeometry> built, const std::span<const TriangleGeometry> geometry) {
+    if (built.size() != geometry.size())
+        return fail(ErrorCode::InvalidArgument, "a BLAS refit needs the geometries of its build");
+    for (std::size_t index = 0; index < built.size(); ++index) {
+        const TriangleGeometry& before = built[index];
+        const TriangleGeometry& item = geometry[index];
+        if (!item.positions)
+            return fail(ErrorCode::InvalidArgument, "a BLAS geometry needs positions");
+        if (item.indices.getAddress() != before.indices.getAddress() || item.triangleCount != before.triangleCount || item.stride != before.stride
+            || item.opaque != before.opaque || item.keyCount != before.keyCount || item.keyStride != before.keyStride)
+            return fail(ErrorCode::InvalidArgument, "a BLAS refit changes only the positions of its geometries");
+        if (item.keyCount > 1 && item.positions.getAddress() != before.positions.getAddress())
+            return fail(ErrorCode::InvalidArgument, "a BLAS with keys refits at the positions of its build");
+    }
+    return {};
+}
+
 }
 
 std::expected<void, Error> AccelerationStructure::adopt(std::expected<std::shared_ptr<Backend::AccelerationStructure>, Error> built) {
@@ -280,10 +297,10 @@ std::expected<void, Error> AccelerationStructure::build(Device& device, const Pt
     return adopt(usesHardware(device) ? Backend::buildHardwareTlas(device, records, count) : Backend::buildSoftwareTlas(device, records, count));
 }
 
-std::expected<void, Error> AccelerationStructure::update() {
+std::expected<void, Error> AccelerationStructure::update(const std::span<const TriangleGeometry> geometry) {
     if (!backend)
         return fail(ErrorCode::InvalidState, "update needs a built acceleration structure");
-    return backend->refit();
+    return backend->refit(geometry);
 }
 
 std::expected<void, Error> AccelerationStructure::update(const std::span<const Instance> instances) {

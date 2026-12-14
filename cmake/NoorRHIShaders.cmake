@@ -159,6 +159,11 @@ function(noorrhi_compile_shaders target)
         endif()
         string(REPLACE ";" "," codes "${codes}")
         list(APPEND header_arguments "-DCODES=${codes}")
+        #! noorrhi_specialize_shader lists the masks of a source.
+        get_source_file_property(specializations "${source}" NOORRHI_SPECIALIZATIONS)
+        if(specializations)
+            list(APPEND header_arguments "-DSPECIALIZATIONS=${specializations}")
+        endif()
         add_custom_command(OUTPUT "${header}"
                            COMMAND "${CMAKE_COMMAND}" ${header_arguments} -P "${NOORRHI_SHADER_HEADER_SCRIPT}"
                            DEPENDS ${header_depends}
@@ -175,6 +180,25 @@ function(noorrhi_compile_shaders target)
     add_library(${target} OBJECT "${data_source}" ${headers})
     set_source_files_properties("${data_source}" PROPERTIES OBJECT_DEPENDS "${modules}")
     target_include_directories(${target} PUBLIC "${output}")
+endfunction()
+
+#! Gives each mask of a source a NoorRHI::Shader <entry>S<mask> per entry point, which shares the one compiled module: bit n of a mask sets the bool
+#! specialization constant with id n, [vk::constant_id(n)] in Slang, to true when the pipeline opens. Mask 0 is the plain <entry>. Call it before
+#! noorrhi_add_shaders, in the same directory, instead of compiling a source once for each value of a switch.
+function(noorrhi_specialize_shader source)
+    cmake_path(ABSOLUTE_PATH source NORMALIZE)
+    set(masks "")
+    foreach(mask IN LISTS ARGN)
+        if(NOT mask MATCHES "^[0-9]+$" OR mask GREATER 4294967295)
+            message(FATAL_ERROR "noorrhi_specialize_shader: ${mask} is not a 32-bit mask")
+        endif()
+        if(NOT mask EQUAL 0)
+            list(APPEND masks ${mask})
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES masks)
+    list(JOIN masks "," masks)
+    set_source_files_properties("${source}" PROPERTIES NOORRHI_SPECIALIZATIONS "${masks}")
 endfunction()
 
 function(noorrhi_add_shaders target)

@@ -409,11 +409,31 @@ TEST_CASE("a dynamic BLAS follows its triangles after an update") {
     REQUIRE_OK(openLayers(*device, layers, false));
     const std::vector<float3> moved{{-0.6f, -0.6f, -1.0f}, {0.6f, -0.6f, -1.0f}, {0.0f, 0.6f, -1.0f}};
     REQUIRE_OK(layers.positions.upload(moved));
-    REQUIRE_OK(layers.blas.update());
+    const TriangleGeometry geometry{.positions = layers.positions.getPtr(), .indices = layers.indices.getPtr(), .triangleCount = 1, .opaque = false};
+    REQUIRE_OK(layers.blas.update(std::span{&geometry, 1}));
     REQUIRE_OK(layers.tlas.update(layers.instances));
     const std::expected<std::uint32_t, Error> value = filterRay(*device, layers, AcceptAll);
     REQUIRE_OK(value);
     CHECK(getHit(*value) == 0x41u);
+}
+
+TEST_CASE("a dynamic BLAS refits at positions in another buffer") {
+    Device* device = Test::getDevice();
+    REQUIRE(device);
+    Layers layers;
+    REQUIRE_OK(openLayers(*device, layers, false));
+    const std::vector<float3> moved{{-0.6f, -0.6f, -1.0f}, {0.6f, -0.6f, -1.0f}, {0.0f, 0.6f, -1.0f}};
+    Buffer<float3> next;
+    REQUIRE_OK(next.open(*device, moved.size()));
+    REQUIRE_OK(next.upload(moved));
+    const TriangleGeometry geometry{.positions = next.getPtr(), .indices = layers.indices.getPtr(), .triangleCount = 1, .opaque = false};
+    REQUIRE_OK(layers.blas.update(std::span{&geometry, 1}));
+    REQUIRE_OK(layers.tlas.update(layers.instances));
+    const std::expected<std::uint32_t, Error> value = filterRay(*device, layers, AcceptAll);
+    REQUIRE_OK(value);
+    CHECK(getHit(*value) == 0x41u);
+    const TriangleGeometry changed{.positions = next.getPtr(), .indices = layers.indices.getPtr(), .triangleCount = 1, .opaque = true};
+    CHECK(layers.blas.update(std::span{&changed, 1}).error().code == ErrorCode::InvalidArgument);
 }
 
 namespace {

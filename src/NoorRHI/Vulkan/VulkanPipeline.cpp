@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -228,12 +229,25 @@ struct PipelineKey {
         add(code);
         add(shader.entryPoint);
         add(shader.stage);
+        add(shader.specialization);
         for (const std::span<const BindingKind> group : shader.groups) {
             add(group.size());
             add(std::as_bytes(group));
         }
     }
 };
+
+Specialization::Specialization(const Shader& shader) {
+    std::uint32_t count = 0;
+    for (std::uint32_t id = 0; id < 32; ++id) {
+        if ((shader.specialization >> id & 1u) == 0)
+            continue;
+        values[count] = vk::True;
+        entries[count] = vk::SpecializationMapEntry(id, count * sizeof(vk::Bool32), sizeof(vk::Bool32));
+        ++count;
+    }
+    info = vk::SpecializationInfo(count, entries.data(), count * sizeof(vk::Bool32), values.data());
+}
 
 std::expected<vk::UniqueShaderModule, Error> createShaderModule(const VulkanDevice& device, const Shader& shader) {
     std::expected<std::span<const std::byte>, Error> selected = selectCode(device, shader);
@@ -337,7 +351,8 @@ std::expected<vk::Pipeline, Error> createComputePipeline(const VulkanDevice& own
     if (!module)
         return std::unexpected(std::move(module.error()));
     const std::string entryPoint(shader.entryPoint);
-    const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, **module, entryPoint.c_str());
+    const Specialization specialization(shader);
+    const vk::PipelineShaderStageCreateInfo stage({}, vk::ShaderStageFlagBits::eCompute, **module, entryPoint.c_str(), specialization.get());
     const vk::PipelineCreateFlags flags = owner.reportsStatistics ? vk::PipelineCreateFlagBits::eCaptureStatisticsKHR : vk::PipelineCreateFlags{};
     const auto make = [&](const vk::PipelineCache cache, const vk::PipelineCreationFeedbackCreateInfo* feedback) {
         vk::ComputePipelineCreateInfo info(flags, stage, layout);
@@ -375,9 +390,11 @@ std::expected<vk::Pipeline, Error> createGraphicsPipeline(const VulkanDevice& ow
         return std::unexpected(std::move(fragment.error()));
     const std::string vertexEntry(desc.vertex.entryPoint);
     const std::string fragmentEntry(desc.fragment.entryPoint);
+    const Specialization vertexSpecialization(desc.vertex);
+    const Specialization fragmentSpecialization(desc.fragment);
     const std::array stages{
-        vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, **vertex, vertexEntry.c_str()),
-        vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eFragment, **fragment, fragmentEntry.c_str()),
+        vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eVertex, **vertex, vertexEntry.c_str(), vertexSpecialization.get()),
+        vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eFragment, **fragment, fragmentEntry.c_str(), fragmentSpecialization.get()),
     };
     const vk::PipelineVertexInputStateCreateInfo vertexInput;
     const vk::PipelineInputAssemblyStateCreateInfo inputAssembly({}, vk::PrimitiveTopology::eTriangleList);
