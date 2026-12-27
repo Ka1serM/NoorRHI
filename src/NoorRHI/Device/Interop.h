@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <functional>
 
 #include "NoorRHI/Commands/CommandList.h"
 #include "NoorRHI/Core/Error.h"
@@ -61,5 +62,7 @@ private:
 [[nodiscard]] std::expected<std::uintptr_t, Error> getImageView(const Image& image);
 [[nodiscard]] std::expected<ExternalImageMemory, Error> exportImageMemory(const Image& image);
 std::uint32_t getNativeFormat(ImageFormat format);
+//! The device runs release once the GPU has finished the command lists opened so far, also those still recording, so a library can free what they use.
+void retire(Device& device, std::function<void()> release);
 
 }

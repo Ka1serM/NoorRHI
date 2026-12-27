@@ -541,6 +541,7 @@ std::expected<void, Error> VulkanDevice::createDevice(const DeviceConfig& config
     vk::PhysicalDeviceVulkan11Features features11;
     features11.shaderDrawParameters = vk::True;
     features11.storageBuffer16BitAccess = supported.get<vk::PhysicalDeviceVulkan11Features>().storageBuffer16BitAccess;
+    features11.uniformAndStorageBuffer16BitAccess = supported.get<vk::PhysicalDeviceVulkan11Features>().uniformAndStorageBuffer16BitAccess;
     vk::PhysicalDeviceVulkan12Features features12;
     features12.shaderFloat16 = supported.get<vk::PhysicalDeviceVulkan12Features>().shaderFloat16;
     features.shaderFloat16 = features12.shaderFloat16;

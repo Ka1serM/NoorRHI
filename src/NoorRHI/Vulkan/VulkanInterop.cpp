@@ -186,6 +186,10 @@ void SharedSemaphore::close() {
     device = nullptr;
 }
 
+void retire(Device& device, std::function<void()> release) {
+    static_cast<Backend::VulkanDevice&>(*Backend::Access::get(device)).retire(std::move(release));
+}
+
 std::uint32_t getNativeFormat(const ImageFormat format) {
     return static_cast<std::uint32_t>(Backend::getVulkanFormat(format));
 }

@@ -1,5 +1,7 @@
 #include "NoorRHI/Vulkan/Vulkan.h"
 
+#include <algorithm>
+
 namespace NoorRHI::Backend {
 
 namespace {
@@ -114,7 +116,9 @@ std::expected<std::uint32_t, Error> VulkanDevice::addBlock(const std::uint32_t h
         buffer = std::move(*created);
     }
     const vk::MemoryAllocateFlagsInfo flagsInfo(hasBuffer ? vk::MemoryAllocateFlagBits::eDeviceAddress : vk::MemoryAllocateFlags{});
-    std::expected<vk::UniqueDeviceMemory, Error> memory = checkVulkan(device->allocateMemoryUnique({size, heap.typeIndex, &flagsInfo}), "vkAllocateMemory");
+    //! The driver may round a buffer up past its size, and the memory must hold all of it.
+    const vk::DeviceSize bytes = hasBuffer ? std::max(size, device->getBufferMemoryRequirements(*buffer).size) : size;
+    std::expected<vk::UniqueDeviceMemory, Error> memory = checkVulkan(device->allocateMemoryUnique({bytes, heap.typeIndex, &flagsInfo}), "vkAllocateMemory");
     if (!memory)
         return std::unexpected(std::move(memory.error()));
 
